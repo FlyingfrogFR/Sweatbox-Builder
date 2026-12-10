@@ -705,7 +705,7 @@ export function PreviewTray({
               setUnitPick(e.target.value ? { id: scnId, label: e.target.value } : null)
             }
             disabled={!maps.units.length}
-            className={`${INPUT} w-[170px]`}
+            className={`${INPUT} w-[170px] min-w-0 shrink`}
             title="CoFrance map unit — taken from the scenario; choose another to override"
           >
             <option value="">
@@ -754,7 +754,12 @@ export function PreviewTray({
               </div>
             )}
           </span>
-          <DeckKey size="sm" onClick={fitView} title="Frame the whole scenario">
+          <DeckKey
+            size="sm"
+            className="flex-none"
+            onClick={fitView}
+            title="Frame the whole scenario"
+          >
             FIT
           </DeckKey>
         </span>
