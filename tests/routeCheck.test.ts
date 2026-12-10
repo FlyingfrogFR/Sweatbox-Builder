@@ -8,6 +8,7 @@ import {
   checkPoolEntry,
   fplText,
   routeCheckTitle,
+  routeError,
 } from "../src/core/routeCheck";
 
 const square = (s: number, w: number, n: number, e: number, ord = 0) => [
@@ -227,5 +228,87 @@ describe("routeCheck — fplText (paste into the NOP's IFPUV)", () => {
     expect(text).toContain("-C172/L-");
     expect(text).toContain("-N0110A045 OKIPA DCT TOU\n");
     expect(notes[0]).toBe("AFR1234AB is longer than 7 characters — IFPS will refuse it");
+  });
+});
+
+// ---------------------------------------------------------------- review ---
+// Findings of the 7.13.0 review, each pinned.
+describe("routeCheck — real-world route shapes (review)", () => {
+  it("reads a SID after the departure aerodrome and a STAR before the arrival one", () => {
+    expect(codes({ route: "LFBD OKIP6W OKIPA DCT TOU AGN8A LFBO" })).toEqual([
+      "warn:APT",
+      "warn:APT",
+    ]);
+    expect(codes({ route: "N0450F350 LFBD/23 OKIP6W OKIPA TOU" })).toEqual(["err:RWY"]);
+    expect(codes({ route: "N0450F350 DCT LGL7A OKIPA DCT TOU" })).toEqual([]);
+    expect(codes({ route: "OKIPA TOU AGN7A LFBO" })).toContainEqual("warn:STAR");
+  });
+
+  it("judges a coded point like any point: inside the home FIRs only, never as an airway", () => {
+    expect(codes({ route: "OKIPA DCT PG267 DCT TOU" })).toEqual(["err:PT"]);
+    const r = run({ dest: "LEBL", route: "TOU DCT GAI DCT BL410 DCT VIBOK" });
+    expect(r.findings).toEqual([]);
+    expect(r.outside).toBe(2);
+  });
+
+  it("recognises an ICAO VFR item 15 (N0100VFR) as VFR", () => {
+    expect(run({ type: "C172", route: "N0100VFR DCT NE DCT SW" }).status).toBe("vfr");
+  });
+
+  it("does not flag the fixes of a route that leaves the home FIRs and comes back", () => {
+    // An L-shaped home: the way from ALFA to BRAVO crosses outside it.
+    const c = buildRouteCheckCtx({
+      waypoints: [
+        { name: "ALFA", lat: 45.5, lon: -1 },
+        { name: "BRAVO", lat: 43.5, lon: 1.5 },
+      ],
+      airports: [{ name: "LFXA", lat: 45, lon: -1.5 }],
+      firBounds: { LFXX: [...square(43, -2, 46, 0, 0), ...square(43, 0, 44, 2, 1)] },
+    });
+    const r = checkPoolEntry(E({ origin: "EGLL", dest: "LEBL", route: "ALFA ITALO BRAVO" }), c);
+    expect(r.findings).toEqual([]);
+    expect(r.outside).toBe(1);
+  });
+
+  it("asks only about incorrect routes; formalities and rule-filled gaps stay marked", () => {
+    const c = ctx();
+    const err = (o: any, rules = false) => routeError(checkPoolEntry(E(o), c), { rules })?.code;
+    expect(err({ route: "OKIPA DCT BALOM DCT TOU" })).toBe("PT");
+    expect(err({ route: "OKIPA DCT DCT TOU" })).toBe("SYN");
+    expect(err({ type: "" })).toBeUndefined(); // × in the pool, but not a route problem
+    expect(err({ cruiseFL: 0 })).toBeUndefined();
+    expect(err({ route: "" })).toBe("RTE");
+    expect(err({ route: "" }, true)).toBeUndefined(); // a rule fills the route from its template
+  });
+});
+
+describe("fplText — the pool's own route, and honest items 8 and 9 (review)", () => {
+  const now = new Date(Date.UTC(2026, 11, 31, 10, 0));
+  const item15 = (o: any) => fplText(E(o), ctx(), now).text.split("\n")[3];
+  it("keeps every token the local check rejects, so IFPS judges what the pool holds", () => {
+    expect(item15({ route: "OKIPA OKIPPA TOU" })).toBe("-N0450F350 OKIPA OKIPPA TOU");
+    expect(item15({ route: "SID OKIPA TOU STAR" })).toBe("-N0450F350 SID OKIPA DCT TOU STAR");
+    expect(item15({ route: "OKIPA N0450F370 TOU" })).toBe("-N0450F350 OKIPA N0450F370 TOU");
+    expect(item15({ route: "LFBD OKIP6W OKIPA TOU LFBO" })).toBe("-N0450F350 OKIP6W OKIPA DCT TOU");
+  });
+
+  it("says which aerodromes it left out of the route", () => {
+    expect(fplText(E({ route: "LFBD OKIPA TOU LFBO" }), ctx(), now).notes[0]).toBe(
+      "LFBD and LFBO left out of the route — aerodromes go in items 13 and 16",
+    );
+  });
+
+  it("derives item 8 from the flight rules and item 9 from ICAO wake categories", () => {
+    const head = (o: any) => fplText(E(o), ctx(), now).text.split("\n").slice(0, 2).join(" ");
+    expect(head({ flightRules: "V", type: "C172", route: "VFR" })).toBe(
+      "(FPL-AFR123-VG -C172/L-SDE3FGHIJ1RWY/LB1",
+    );
+    expect(head({ route: "OKIPA TOU VFR" })).toMatch(/^\(FPL-AFR123-YS /);
+    expect(head({ type: "B748" })).toContain("-B748/H-");
+    expect(head({ type: "A388" })).toContain("-A388/J-");
+    expect(head({ type: "P28A" })).toContain("-P28A/L-");
+    const { text, notes } = fplText(E({ type: "XY12" }), ctx(), now);
+    expect(text).toContain("-XY12/M-");
+    expect(notes).toContain("Wake category M assumed for XY12");
   });
 });

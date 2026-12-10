@@ -35,7 +35,7 @@ import { deriveExportSettings, initPseudoPilotFor, nameIsReady } from "../core/e
 import { UpdateDialog } from "./UpdateDialog";
 import { StorageDialog, type StorageReason } from "./StorageDialog";
 import { RouteCheckDialog, type RouteAsk } from "./RouteCheckDialog";
-import { buildRouteCheckCtx, checkPoolEntry } from "../core/routeCheck";
+import { buildRouteCheckCtx, checkPoolEntry, routeError } from "../core/routeCheck";
 import { checkForUpdate, installUpdate, skipVersion, type UpdateInfo } from "../net/updater";
 import type { ExportSettings } from "../core/exportSettings";
 
@@ -123,14 +123,15 @@ export default function DeckApp() {
     () => buildRouteCheckCtx({ waypoints, airports, firBounds, stars }),
     [waypoints, airports, firBounds, stars],
   );
-  const routeErrors = (entries: any[]) =>
+  // The flights whose ROUTE is wrong — what the deck asks about. Formalities
+  // (type, aerodromes, level) stay marked in the pool but never ask; a rule
+  // fills an empty route from its template, so "No route" asks only on the
+  // board.
+  const routeErrors = (entries: any[], rules = false) =>
     entries
-      .map((entry) => ({ entry, r: checkPoolEntry(entry, routeCtx) }))
-      .filter(({ r }) => r.status === "err")
-      .map(({ entry, r }) => ({
-        entry,
-        first: r.findings.find((f) => f.sev === "err")?.msg || "route problem",
-      }));
+      .map((entry) => ({ entry, f: routeError(checkPoolEntry(entry, routeCtx), { rules }) }))
+      .filter(({ f }) => f)
+      .map(({ entry, f }) => ({ entry, first: f!.msg }));
   const [vatsimCache, setVatsimCache] = useState<any>({
     pilots: [],
     icao: "",
@@ -342,6 +343,7 @@ export default function DeckApp() {
     setEditingAc(null);
     setTray(null);
     setRewindOpen(false);
+    setRouteAsk(null);
     setShipped(null);
     setLastExport(slots.getLastExport(name));
     boardSweep();
@@ -484,7 +486,7 @@ export default function DeckApp() {
   // put); `skip`: pool entries left out because their route has an error.
   // With nothing flagged — or USE ANYWAY — the pool goes in whole, exactly as
   // before, so the rules generate what they always did.
-  const runRules = (opts: { asked?: boolean; skip?: Set<string> } = {}) => {
+  const runRules = (opts: { asked?: boolean; skip?: Set<string>; skipped?: number } = {}) => {
     // Read through the ref: the workbench live-commits edits on blur, and a
     // RUN RULES click can land before React re-renders this closure — the ref
     // always holds the freshest scenario.
@@ -537,36 +539,40 @@ export default function DeckApp() {
     }
     // Flights the rules drew whose route has an error: ask before using them.
     if (!opts.asked) {
-      const flagged = routeErrors(poolIn.filter((p: any) => claimed.has(claimKey(p))));
+      const flagged = routeErrors(
+        poolIn.filter((p: any) => claimed.has(claimKey(p))),
+        true,
+      );
       if (flagged.length) {
-        const skip = new Set(routeErrors(pool).map(({ entry }) => entry.id));
+        // SKIP leaves out every pool entry with a route error, so the flights
+        // drawn in their place are never flagged ones either.
+        const skip = new Set(routeErrors(pool, true).map(({ entry }) => entry.id));
         setRouteAsk({
           kind: "rules",
           flagged,
           total: fresh.length,
           onUse: () => runRules({ asked: true }),
-          onSkip: () => runRules({ asked: true, skip }),
+          onSkip: () => runRules({ asked: true, skip, skipped: flagged.length }),
         });
         return;
       }
     }
     snapshot("before RUN RULES");
     setTray(null);
+    const skipNote = opts.skipped
+      ? ` · ${opts.skipped} flight${opts.skipped === 1 ? "" : "s"} with route problems skipped`
+      : "";
     if (warnings.length) toast(warnings.join("<br>"), "warn");
     setScenario({ ...sc, aircraft: sortByStart(ac) });
     setFlashIds(new Set(fresh.map((a) => a.id)));
     if (errors.length)
       toast(
-        `${errors.length} rule${errors.length > 1 ? "s" : ""} failed:<br>${errors.join("<br>")}`,
+        `${errors.length} rule${errors.length > 1 ? "s" : ""} failed:<br>${errors.join("<br>")}${skipNote}`,
         "err",
       );
     else
       toast(
-        `${rules.length} rule${rules.length > 1 ? "s" : ""} → <b>${fresh.length} aircraft</b> regenerated${
-          opts.skip
-            ? ` · ${opts.skip.size} flight${opts.skip.size === 1 ? "" : "s"} with route problems skipped`
-            : ""
-        }`,
+        `${rules.length} rule${rules.length > 1 ? "s" : ""} → <b>${fresh.length} aircraft</b> regenerated${skipNote}`,
         "ok",
       );
     return fresh.length;
@@ -704,6 +710,7 @@ export default function DeckApp() {
       }
       if (
         (e.ctrlKey || e.metaKey) &&
+        !routeAsk &&
         !(e.target as HTMLElement)?.closest?.("input,select,textarea")
       ) {
         if (e.key === "e") {

@@ -64,7 +64,10 @@ export interface RouteCheckCtx {
 const SPEED_LEVEL = /^(N\d{4}|K\d{4}|M\d{3})(F\d{3}|A\d{3}|S\d{4}|M\d{4}|VFR)$/;
 const LATLON = /^(\d{2})(\d{2})?(\d{2})?([NS])(\d{3})(\d{2})?(\d{2})?([EW])$/;
 const BRG_DIST = /^([A-Z]{2,5})(\d{3})(\d{3})$/;
-const AIRWAY = /^[A-Z]{1,3}\d{1,4}[A-Z]?$/;
+// Airway designators only (UN858, UL612, UT10, T163, Y111, A1). Coded points
+// such as PG267 or BL410 do not match and are judged as points.
+const AIRWAY = /^(U[ABGHJLMNPQRTVWYZ]|[ABGHJLMNPQRTVWYZ])\d{1,3}[A-Z]?$/;
+const CODED = /^[A-Z]{1,5}\d{1,4}[A-Z]?$/;
 const NAT = /^NAT[A-Z]$/;
 const PROC = /^[A-Z]{2,5}\d[A-Z]?$/;
 const NAME = /^[A-Z]{2,5}$/;
@@ -111,7 +114,9 @@ const nearest = (cands: Pt[], from: Pt | null) => {
   return best;
 };
 
-/** Split and classify a route the way IFPS reads item 15. */
+/** Split and classify a route the way IFPS reads item 15. Every token comes
+ *  back — a rejected one as kind "bad", raw text kept — so the FPL copied for
+ *  the NOP is the pool's route, not a repaired one. */
 function tokenize(route: string, entry: any, ctx: RouteCheckCtx | null, findings: RouteFinding[]) {
   const raws = String(route || "")
     .trim()
@@ -120,6 +125,20 @@ function tokenize(route: string, entry: any, ctx: RouteCheckCtx | null, findings
     .filter(Boolean);
   const origin = String(entry.origin || "").toUpperCase();
   const dest = String(entry.dest || "").toUpperCase();
+  const baseOf = (r: string) => r.split("/")[0];
+  // Where the route really starts and ends: past an opening speed/level group,
+  // the departure aerodrome (with or without a runway) and DCT; before the
+  // arrival aerodrome, a runway, DCT or the truncation T. A SID sits at the
+  // start, a STAR at the end.
+  let startIdx = 0;
+  if (raws[0] && !raws[0].includes("/") && SPEED_LEVEL.test(raws[0])) startIdx = 1;
+  while (startIdx < raws.length && [origin, "DCT"].includes(baseOf(raws[startIdx]))) startIdx++;
+  let endIdx = raws.length - 1;
+  while (
+    endIdx > startIdx &&
+    ([dest, "DCT", "T"].includes(baseOf(raws[endIdx])) || /^RWY?\d{2}[LRC]?$/.test(raws[endIdx]))
+  )
+    endIdx--;
   const out: Tok[] = [];
   let prevPt: Pt | null = null;
   raws.forEach((raw, i) => {
@@ -127,6 +146,10 @@ function tokenize(route: string, entry: any, ctx: RouteCheckCtx | null, findings
     const suffix = rest.join("/");
     const last = i === raws.length - 1;
     const t: Tok = { raw, base, kind: "bad" };
+    const bad = (msg: string, code = "SYN") => {
+      findings.push({ sev: "err", code, msg });
+      out.push(t);
+    };
     if (suffix) {
       if (RUNWAY.test(suffix) || (ICAO4.test(base) && /^\d/.test(suffix))) {
         findings.push({
@@ -150,25 +173,13 @@ function tokenize(route: string, entry: any, ctx: RouteCheckCtx | null, findings
       out.push({ ...t, kind: "spdlvl", level: lv });
       return;
     }
-    if (SPEED_LEVEL.test(base)) {
-      findings.push({
-        sev: "err",
-        code: "SYN",
-        msg: `${raw}: a speed/level group must follow a point (POINT/${base})`,
-      });
-      return;
-    }
+    if (SPEED_LEVEL.test(base))
+      return bad(`${raw}: a speed/level group must follow a point (POINT/${base})`);
     if (base === "DCT") return out.push({ ...t, kind: "dct" });
     if (RULES.has(base)) return out.push({ ...t, kind: "rules" });
     if (base === "T" && last) return out.push({ ...t, kind: "trunc" });
-    if (base === "SID" || base === "STAR") {
-      findings.push({
-        sev: "err",
-        code: "SYN",
-        msg: `"${base}" is a placeholder — file the procedure name or leave it out`,
-      });
-      return;
-    }
+    if (base === "SID" || base === "STAR")
+      return bad(`"${base}" is a placeholder — file the procedure name or leave it out`);
     const ll = base.match(LATLON);
     if (ll && !ll[2] === !ll[6] && !ll[3] === !ll[7]) {
       const pt = latLonOf(ll);
@@ -190,14 +201,8 @@ function tokenize(route: string, entry: any, ctx: RouteCheckCtx | null, findings
       const pt = ctx?.apt.get(base);
       return out.push({ ...t, kind: "apt", pt });
     }
-    if (/^RWY?\d{2}[LRC]?$/.test(base)) {
-      findings.push({
-        sev: "err",
-        code: "RWY",
-        msg: `${raw}: a runway does not belong in the route`,
-      });
-      return;
-    }
+    if (/^RWY?\d{2}[LRC]?$/.test(base))
+      return bad(`${raw}: a runway does not belong in the route`, "RWY");
     if (NAT.test(base)) return out.push({ ...t, kind: "awy" });
     const bd = base.match(BRG_DIST);
     if (bd) {
@@ -208,19 +213,17 @@ function tokenize(route: string, entry: any, ctx: RouteCheckCtx | null, findings
       if (pt) prevPt = pt;
       return out.push({ ...t, kind: "point", pt });
     }
-    // A SID opens the route (after the speed/level group, if any); a STAR
-    // closes it. Elsewhere "ENE4"-like names read as airways.
-    const first = i === 0 || (i === 1 && out[0]?.kind === "spdlvl");
-    if (PROC.test(base) && (first || last)) return out.push({ ...t, kind: first ? "sid" : "star" });
+    if (PROC.test(base) && (i === startIdx || i === endIdx))
+      return out.push({ ...t, kind: i === startIdx ? "sid" : "star" });
     if (AIRWAY.test(base)) return out.push({ ...t, kind: "awy" });
-    if (NAME.test(base)) return out.push({ ...t, kind: "point", named: true });
-    findings.push({
-      sev: "err",
-      code: "SYN",
-      msg: /^[A-Z0-9]+$/.test(base)
+    // A name the navdata could know: letters (OKIPA, TOU) or a coded point
+    // (PG267, BL410) — judged like any point, inside the home FIRs only.
+    if (NAME.test(base) || CODED.test(base)) return out.push({ ...t, kind: "point", named: true });
+    bad(
+      /^[A-Z0-9]+$/.test(base)
         ? `${base}: not a valid point, airway or procedure name`
         : `${raw}: not a valid route item`,
-    });
+    );
   });
   return out;
 }
@@ -304,7 +307,13 @@ function judge(entry: any, ctx: RouteCheckCtx): RouteCheckResult {
   const dest = String(entry?.dest || "").toUpperCase();
   const fl = Math.round(+entry?.cruiseFL || 0);
 
-  if (entry?.flightRules === "V" || /^VFR(\s|$)/i.test(route))
+  // VFR: the flight rules the import kept, a route that opens with VFR, or an
+  // ICAO VFR item 15 (a speed/level group whose level is VFR: N0100VFR).
+  if (
+    entry?.flightRules === "V" ||
+    /^VFR(\s|$)/i.test(route) ||
+    /^(N\d{4}|K\d{4}|M\d{3})VFR(\s|$)/i.test(route)
+  )
     return { status: "vfr", findings: [], checked: 0, outside: 0 };
 
   // ---- formalities
@@ -394,6 +403,18 @@ function judge(entry: any, ctx: RouteCheckCtx): RouteCheckResult {
     if (d) nodes.push({ pt: d });
     const resolvedIdx = nodes.map((n, i) => (n.pt ? i : -1)).filter((i) => i >= 0);
     const inHome = (p: Pt) => ctx.coverage === "span" || ctx.inside(p);
+    // The way between two known points stays inside the home FIRs — a route
+    // can leave and come back (Nice → Basel via Italy and Switzerland), and
+    // the fixes on the way out are the neighbour's, not a typo.
+    const pathHome = (a: Pt, b: Pt) => {
+      if (ctx.coverage === "span") return true;
+      const d = distanceNm(a.lat, a.lon, b.lat, b.lon),
+        brg = bearingBetween(a.lat, a.lon, b.lat, b.lon),
+        n = Math.ceil(d / 10);
+      for (let k = 1; k < n; k++)
+        if (!ctx.inside(destinationPoint(a.lat, a.lon, brg, (d * k) / n))) return false;
+      return true;
+    };
     const unknown: string[] = [];
     nodes.forEach((n, i) => {
       if (!n.tok) return;
@@ -405,7 +426,9 @@ function judge(entry: any, ctx: RouteCheckCtx): RouteCheckResult {
       const prev = [...resolvedIdx].reverse().find((j) => j < i);
       const next = resolvedIdx.find((j) => j > i);
       if (prev === undefined || next === undefined) return void outside++;
-      if (inHome(nodes[prev].pt!) && inHome(nodes[next].pt!)) unknown.push(n.tok.base);
+      const A = nodes[prev].pt!,
+        B = nodes[next].pt!;
+      if (inHome(A) && inHome(B) && pathHome(A, B)) unknown.push(n.tok.base);
       else outside++;
     });
     for (const u of [...new Set(unknown)])
@@ -454,7 +477,9 @@ function judge(entry: any, ctx: RouteCheckCtx): RouteCheckResult {
   }
 
   // ---- a STAR the loaded ESE knows under another number
-  const lastTok = toks[toks.length - 1];
+  // The STAR is wherever the route really ends — an arrival aerodrome written
+  // after it does not hide it.
+  const lastTok = toks.find((t) => t.kind === "star");
   const known = ctx.starsByApt.get(dest);
   if (lastTok?.kind === "star" && known?.length && !known.includes(lastTok.base)) {
     const same = known.filter((n) => procBase(n) === procBase(lastTok.base));
@@ -487,6 +512,21 @@ function finish(
   return { status, findings, checked, outside };
 }
 
+/**
+ * The first error that makes the ROUTE incorrect — what the deck asks about
+ * before a flight is used. Formalities (type, aerodromes, cruise level) stay
+ * marked in the pool but never ask; for rules, which fill an empty route from
+ * the template, "No route" does not ask either.
+ */
+export function routeError(r: RouteCheckResult, opts: { rules?: boolean } = {}) {
+  return (
+    r.findings.find(
+      (f) =>
+        f.sev === "err" && ["SYN", "PT", "RWY", ...(opts.rules ? [] : ["RTE"])].includes(f.code),
+    ) || null
+  );
+}
+
 /** The route check of one pool entry — cached per entry object. */
 export function checkPoolEntry(entry: any, ctx: RouteCheckCtx): RouteCheckResult {
   if (!entry || typeof entry !== "object") return judge({}, ctx);
@@ -514,17 +554,58 @@ export function routeCheckTitle(r: RouteCheckResult, ctx: RouteCheckCtx): string
 }
 
 // ------------------------------------------------------------ FPL text ---
-const wtcOf = (type: string) => {
+// Item 9's wake category, ICAO Doc 8643 — its own table: the app's TYPE_CATS
+// groups types for traffic generation (B748 with the A380, no GA designators).
+const WTC_J = new Set(["A388"]);
+const WTC_H = new Set([...TYPE_CATS.H.types, "B748", "A124", "AN22", "IL96"]);
+const WTC_L = new Set([
+  ...TYPE_CATS.L.types,
+  "P28A",
+  "P28B",
+  "P28R",
+  "PA32",
+  "PA46",
+  "DR40",
+  "DR10",
+  "TB10",
+  "TB20",
+  "C150",
+  "C152",
+  "C177",
+  "C206",
+  "C210",
+  "DA20",
+  "DA40",
+  "SR20",
+  "BE36",
+  "BE58",
+  "M20P",
+  "M20T",
+  "C25A",
+  "C25B",
+  "C25C",
+  "E50P",
+  "PC6T",
+  "AT3T",
+]);
+const wtcOf = (type: string): string | null => {
   const t = String(type || "").toUpperCase();
-  for (const k of ["J", "H", "L", "M"]) if (TYPE_CATS[k]?.types.includes(t)) return k;
-  return "M";
+  if (WTC_J.has(t)) return "J";
+  if (WTC_H.has(t)) return "H";
+  if (WTC_L.has(t)) return "L";
+  if (TYPE_CATS.M.types.includes(t)) return "M";
+  return null;
 };
 
 /**
  * The entry as an ICAO FPL message, ready to paste into the public NOP's IFPUV
- * (Flight Planning → free text). Equipment and item 18 are clearly marked
- * placeholders — the pool does not keep them — and the date is tomorrow,
- * within IFPUV's 120 h window. `notes` lists what the mentor should know.
+ * (Flight Planning → free text). Item 15 is the pool's own route — every token
+ * kept, the ones the local check rejects included, so IFPS judges what the
+ * pool holds; only the aerodromes written at its ends go (they are items 13
+ * and 16) and DCT goes back between two bare points. Equipment and item 18 are
+ * marked placeholders — the pool does not keep them — and the date is
+ * tomorrow, within IFPUV's 120 h window. `notes` lists what the mentor should
+ * know; they are plain text.
  */
 export function fplText(
   entry: any,
@@ -535,15 +616,31 @@ export function fplText(
   const cs = String(entry?.callsign || "").toUpperCase();
   if (cs.length > 7) notes.push(`${cs} is longer than 7 characters — IFPS will refuse it`);
   const type = String(entry?.type || "ZZZZ").toUpperCase();
-  const wtc = wtcOf(type);
+  let wtc = wtcOf(type);
+  if (!wtc) {
+    wtc = "M";
+    notes.push(`Wake category M assumed for ${type}`);
+  }
   const origin = String(entry?.origin || "ZZZZ").toUpperCase();
   const dest = String(entry?.dest || "ZZZZ").toUpperCase();
   const fl = Math.round(+entry?.cruiseFL || 0);
+  const route = String(entry?.route || "");
   const findings: RouteFinding[] = [];
-  let toks = tokenize(String(entry?.route || ""), entry, ctx || null, findings);
+  let toks = tokenize(route, entry, ctx || null, findings);
   let group = "";
   if (toks[0]?.kind === "spdlvl") group = toks.shift()!.raw;
-  toks = toks.filter((t, i, a) => !(t.kind === "apt" && (i === 0 || i === a.length - 1)));
+  const dropped = toks.filter((t, i, a) => t.kind === "apt" && (i === 0 || i === a.length - 1));
+  toks = toks.filter((t) => !dropped.includes(t));
+  if (dropped.length)
+    notes.push(
+      `${dropped.map((t) => t.raw).join(" and ")} left out of the route — aerodromes go in items 13 and 16`,
+    );
+  // Item 8: the flight rules the import kept, else IFR switching to VFR when
+  // the route says so.
+  const fr = String(entry?.flightRules || "").toUpperCase();
+  const hasVfr = toks.some((t) => t.kind === "rules" && t.base === "VFR") || /VFR$/.test(group);
+  const rules = /^[IVYZ]$/.test(fr) ? fr : hasVfr ? "Y" : "I";
+  if (rules === "V") notes.push("VFR flight plan — IFPS processes only the IFR part of a flight");
   const speed = wtc === "L" ? "N0250" : "N0450";
   if (!group) group = `${speed}F${String(fl || 350).padStart(3, "0")}`;
   // IFPS looks for an airway between two points with nothing between them —
@@ -572,7 +669,7 @@ export function fplText(
     String(tomorrow.getUTCDate()).padStart(2, "0");
   notes.push("Equipment and PBN are placeholders — the pool does not keep them");
   const text = [
-    `(FPL-${cs || "ZZZZZ"}-IS`,
+    `(FPL-${cs || "ZZZZZ"}-${rules}${rules === "V" ? "G" : "S"}`,
     `-${type}/${wtc}-SDE3FGHIJ1RWY/LB1`,
     `-${origin}1200`,
     `-${[group, ...parts].join(" ")}`,

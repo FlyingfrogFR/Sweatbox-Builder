@@ -54,6 +54,13 @@ const CHECK_CHIP: Record<string, { label: (n: number) => string; cls: string }> 
   vfr: { label: () => "VFR", cls: "text-tx5 bg-inset border-bd3" },
 };
 const problemOf = (r: any) => r && (r.status === "err" || r.status === "warn");
+// Toasts render HTML: anything taken from an entry (an imported pool.json can
+// hold anything) is escaped before it goes in one.
+const esc = (v: string) =>
+  String(v).replace(
+    /[&<>"]/g,
+    (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!,
+  );
 
 const INPUT =
   "h-8 bg-inset border border-bd3 rounded-md px-2.5 font-mono text-[12px] text-tx1 outline-none focus:border-cy-fg";
@@ -614,7 +621,7 @@ function PoolEditRow({ p, pool, selected, onSave, onCancel, onDirty, routeCtx, t
       await navigator.clipboard.writeText(text);
       toast(
         `FPL copied — paste it into Eurocontrol's public NOP (Flight Planning → IFPUV) for the real IFPS verdict.${
-          notes.length ? `<br>${notes.map((n) => `! ${n}`).join("<br>")}` : ""
+          notes.length ? `<br>${notes.map((n) => `! ${esc(n)}`).join("<br>")}` : ""
         }`,
         "ok",
       );
@@ -644,6 +651,9 @@ function PoolEditRow({ p, pool, selected, onSave, onCancel, onDirty, routeCtx, t
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // A dialog over the deck (ROUTE PROBLEMS, STORAGE FULL…) takes Escape
+      // first — never let it discard a draft nobody is looking at.
+      if (document.querySelector('[aria-modal="true"]')) return;
       const el = gridRef.current;
       const tray = el?.closest(".dk-tray");
       // Only while this row can be seen: the pool body stays mounted behind
@@ -1021,6 +1031,7 @@ function PoolBody({
           on={fProb}
           onClick={() => setFProb(!fProb)}
           tone="am"
+          size="md"
           disabled={!problems && !fProb}
           title="Show only the flights whose route check found a problem (× or !). IFPS-style check against your sector files — not a Eurocontrol validation."
         >
@@ -1057,7 +1068,7 @@ function PoolBody({
                 <input
                   type="checkbox"
                   className="accent-cy-fg"
-                  checked={sel.size === filtered.length && filtered.length > 0}
+                  checked={filtered.length > 0 && filtered.every((p: any) => sel.has(p.id))}
                   onChange={(e) =>
                     setSel(e.target.checked ? new Set(filtered.map((p: any) => p.id)) : new Set())
                   }

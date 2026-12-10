@@ -109,9 +109,18 @@ await page.waitForTimeout(300);
 let dlg = page.locator('[data-route-ask="board"]');
 check((await dlg.count()) === 1 && (await dlg.innerText()).includes("1 of the 2 flights have a route problem") && (await dlg.innerText()).includes("AFR500"), "ADD TO BOARD with a × flight asks first, naming it");
 check((await dlg.innerText()).includes("DCT DCT"), "and shows its first error");
+// While it asks, the deck behind it is not operable: Tab stays inside, and the
+// Ctrl/Cmd shortcuts (new slot, switch slot) wait.
+for (let k = 0; k < 4; k++) await page.keyboard.press("Tab");
+check(await page.evaluate(() => !!document.activeElement?.closest("[data-route-ask]")), "Tab stays inside the dialog");
+const slotsBefore = await page.evaluate(() => localStorage.getItem("sb:list"));
+await page.keyboard.press("Control+n");
+await page.waitForTimeout(300);
+check((await page.evaluate(() => localStorage.getItem("sb:list"))) === slotsBefore && (await dlg.count()) === 1, "Ctrl+N waits while the question is open");
 await page.keyboard.press("Escape");
 await page.waitForTimeout(250);
 check((await dlg.count()) === 0 && (await tray.locator('.dk-key:has-text("ADD 2 TO BOARD")').count()) === 1, "Escape cancels and keeps the selection");
+check(await page.evaluate(() => /ADD 2 TO BOARD/.test(document.activeElement?.textContent || "")), "focus goes back to ADD TO BOARD");
 check((await board()).length === 0, "nothing reached the board");
 await tray.locator('.dk-key:has-text("ADD 2 TO BOARD")').click();
 await page.waitForTimeout(300);

@@ -26,8 +26,31 @@ const SHOW = 8;
 export function RouteCheckDialog({ ask, onClose }: { ask: RouteAsk; onClose: () => void }) {
   const skipRef = useRef<HTMLButtonElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
+  // Focus goes back where it was (ADD TO BOARD, RUN RULES) when it closes.
+  useEffect(() => {
+    const before = document.activeElement as HTMLElement | null;
+    return () => {
+      if (before && before.isConnected) before.focus();
+    };
+  }, []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Tab stays inside the dialog: the deck behind it must not be operable
+      // while a question is pending.
+      if (e.key === "Tab") {
+        const keys = [...(boxRef.current?.querySelectorAll("button") || [])].filter(
+          (b) => !(b as HTMLButtonElement).disabled,
+        ) as HTMLElement[];
+        if (!keys.length) return;
+        const i = keys.indexOf(document.activeElement as HTMLElement);
+        const next = e.shiftKey
+          ? keys[(i <= 0 ? keys.length : i) - 1]
+          : keys[(i + 1) % keys.length];
+        e.preventDefault();
+        next.focus();
+        return;
+      }
       if (e.key !== "Escape") return;
       e.stopPropagation();
       e.preventDefault();
@@ -60,7 +83,10 @@ export function RouteCheckDialog({ ask, onClose }: { ask: RouteAsk; onClose: () 
       aria-labelledby="dk-routeask-title"
       data-route-ask={ask.kind}
     >
-      <div className="w-full max-w-[540px] bg-panel border border-bd3 rounded-xl shadow-[0_24px_60px_rgb(0_0_0/0.5)] overflow-hidden">
+      <div
+        ref={boxRef}
+        className="w-full max-w-[540px] bg-panel border border-bd3 rounded-xl shadow-[0_24px_60px_rgb(0_0_0/0.5)] overflow-hidden"
+      >
         <div className="px-4 py-3 border-b border-bd1 bg-inset flex items-center gap-2.5">
           <span
             id="dk-routeask-title"

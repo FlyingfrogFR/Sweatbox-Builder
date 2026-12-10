@@ -63,6 +63,12 @@ function Note({ tone = "tx7", children }: any) {
   return <div className={`text-[10.5px] ${cls}`}>{children}</div>;
 }
 
+// A shared or library pool carries the route fields only. The flags an earlier
+// import set on the same callsign (flight rules, an assumed level) would
+// otherwise survive the pool's merge by callsign — write them explicitly.
+const withoutFlags = (pool: any[]) =>
+  pool.map((e) => ({ ...e, flightRules: "", flDefaulted: false }));
+
 export function PoolShareSection({ pool, poolAirac, onAddToPool, toast }: any) {
   // ---------- library ----------
   const [lib, setLib] = useState<LibraryEntry[] | null>(null);
@@ -93,7 +99,7 @@ export function PoolShareSection({ pool, poolAirac, onAddToPool, toast }: any) {
     setLoadingFile(e.file);
     try {
       const sp = await fetchLibraryPool(e.file);
-      onAddToPool(sp.pool, "library");
+      onAddToPool(withoutFlags(sp.pool), "library");
       toast(`<b>${e.name}</b> — ${sp.pool.length} flight plans added`, "ok");
     } catch (err: any) {
       toast(String(err?.message || err), "err");
@@ -110,7 +116,7 @@ export function PoolShareSection({ pool, poolAirac, onAddToPool, toast }: any) {
     setGetBusy(true);
     try {
       const sp = await fetchSharedPool(code);
-      onAddToPool(sp.pool, "shared");
+      onAddToPool(withoutFlags(sp.pool), "shared");
       toast(
         `${sp.pool.length} flight plans added${sp.name ? ` from <b>${sp.name}</b>` : ""}`,
         "ok",
