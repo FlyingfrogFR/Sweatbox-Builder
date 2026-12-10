@@ -12,8 +12,36 @@
 // note). A point that fails between two known ones stays an error, and a
 // route where nothing resolves at all is one error, not one per point.
 //
+// Two of the engine's rows are about the deck's own, deliberate output and
+// are left out (PREVIEW only ever replays what the deck writes):
+// - "Spawns 1.0 NM from X. Keep at least 1 NM…" — 1 NM is the deck's minimum
+//   and default pre-entry offset. Written with seven decimals it reads back
+//   as 0.999996 about half the time, and the engine's "< 1" calls that an
+//   error. The row goes when the distance it prints is 1.0.
+// - "Spawn heading 118° but B bears 79°" — the deck aims a spawn at the fix
+//   AFTER its spawn fix (generateSweatbox, parity-locked), so every route
+//   that bends at the spawn fix gets this warning and nothing can be done
+//   about it. The row goes when the heading points at the second route point;
+//   a heading that points nowhere on the route is still reported.
+//
 // The engine is untouched: it stays the line-for-line port of engine.js.
-import { lint, type Nav } from "./engine";
+import { lint, bearing, angDiff, type Nav } from "./engine";
+
+const AT_MINIMUM = /^Spawns 1\.0 NM from /,
+  SPAWN_HEADING = /^Spawn heading /;
+/** A lint row that only describes how the deck places and aims a spawn. */
+function deckOwn(row: any, scn: any, routes: any[]): boolean {
+  if (!(row.idx >= 0)) return false;
+  if (AT_MINIMUM.test(row.msg)) return true;
+  if (!SPAWN_HEADING.test(row.msg)) return false;
+  const a = scn.aircraft[row.idx],
+    next = routes[row.idx] && routes[row.idx].pts[1];
+  return (
+    !!next &&
+    isFinite(a.hdg) &&
+    Math.abs(angDiff(a.hdg, bearing(a.lat, a.lon, next.lat, next.lon))) <= 3
+  );
+}
 
 /**
  * Split a route's unresolved tokens: `head` are faults, `tail` is the route
@@ -72,7 +100,7 @@ export function checks(scn: any, nav: Nav | null, routes: any[]) {
     tails.push(tail);
     return { ...r, unresolved: head };
   });
-  const out = lint(scn, nav, shown);
+  const out = lint(scn, nav, shown).filter((row: any) => !deckOwn(row, scn, routes));
   scn.aircraft.forEach((a: any, i: number) => {
     const tail = tails[i];
     // lint says nothing about the route of an aircraft it could not place

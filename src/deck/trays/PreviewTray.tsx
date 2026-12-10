@@ -685,7 +685,7 @@ export function PreviewTray({
       } else if (e.code === "ArrowLeft") {
         e.preventDefault();
         seek(tRef.current - (e.shiftKey ? 300 : 30));
-      } else if (/^Digit[1-5]$/.test(e.code)) setSpeed(SPEEDS[+e.code.slice(5) - 1]);
+      } else if (/^(Digit|Numpad)[1-5]$/.test(e.code)) setSpeed(SPEEDS[+e.code.slice(-1) - 1]);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -882,6 +882,11 @@ export function PreviewTray({
                       <span className="text-tx7">T+{fmtT(c.t1)}</span>
                     </button>
                   ))}
+                {sim && conflicts.length > 200 && (
+                  <div className="text-tx7 px-1.5 py-1">
+                    +{conflicts.length - 200} later ones not listed.
+                  </div>
+                )}
                 {sim && !conflicts.length && (
                   <div className="text-tx7 px-1.5 py-1">None on the routes as written.</div>
                 )}
