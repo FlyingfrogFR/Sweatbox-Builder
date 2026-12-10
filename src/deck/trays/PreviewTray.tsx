@@ -685,7 +685,13 @@ export function PreviewTray({
       } else if (e.code === "ArrowLeft") {
         e.preventDefault();
         seek(tRef.current - (e.shiftKey ? 300 : 30));
-      } else if (/^(Digit|Numpad)[1-5]$/.test(e.code)) setSpeed(SPEEDS[+e.code.slice(-1) - 1]);
+      } else if (
+        // The digit row by position (AZERTY needs Shift for the digits), the
+        // keypad only while it types digits: with NumLock off its 4 is ←.
+        /^Digit[1-5]$/.test(e.code) ||
+        (/^Numpad[1-5]$/.test(e.code) && /^[1-5]$/.test(e.key))
+      )
+        setSpeed(SPEEDS[+e.code.slice(-1) - 1]);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
