@@ -219,7 +219,7 @@ export function PreviewTray({
   const dirty = useRef(true);
   const viewRef = useRef({ center: [46.6, 2.4], refLat: 46.6, zoom: 5 });
   const live = useRef<any>({});
-  live.current = { sim, conflicts, load, feats, rw, rules, sel, playing, speed, flying };
+  live.current = { sim, conflicts, load, feats, rw, rules, sel, playing, speed, flying, open };
   useEffect(() => {
     dirty.current = true;
   });
@@ -277,9 +277,11 @@ export function PreviewTray({
     dirty.current = true;
   };
 
-  const fitView = useCallback(() => {
+  // Returns whether the view was actually framed (false while the scope has
+  // no size yet, or there is nothing to frame).
+  const fitView = useCallback((): boolean => {
     const { W, H } = size.current;
-    if (!W || !H) return;
+    if (!W || !H) return false;
     let a = 90,
       b = 180,
       c = -90,
@@ -318,7 +320,7 @@ export function PreviewTray({
         add(q(la, 0.95), q(lo, 0.95));
       }
     }
-    if (!n) return;
+    if (!n) return false;
     const v = viewRef.current;
     v.center = [(a + c) / 2, (b + d) / 2];
     v.refLat = v.center[0];
@@ -327,16 +329,20 @@ export function PreviewTray({
     const need = Math.max(wNM / 0.85, (hNM / 0.85) * (W / H));
     v.zoom = Math.max(3, Math.min(12, 9 - Math.log2(need / (40 * (W / 1600)))));
     dirty.current = true;
+    return true;
   }, []);
 
   // Frame the scenario when it (or the tray) first shows.
-  // Once per scenario: a recompute of the same one keeps the user's view.
+  // Once per scenario: a recompute of the same one keeps the user's view. A
+  // framing that could not happen yet (the scope has no size) is not counted
+  // as done — resize() tries again.
   const fittedFor = useRef("");
+  const scnIdRef = useRef(scnId);
+  scnIdRef.current = scnId;
   useEffect(() => {
     if (!open || !sim || fittedFor.current === scnId) return;
     const id = requestAnimationFrame(() => {
-      fitView();
-      fittedFor.current = scnId;
+      if (fitView()) fittedFor.current = scnId;
     });
     return () => cancelAnimationFrame(id);
   }, [open, sim, scnId, fitView]);
@@ -532,6 +538,9 @@ export function PreviewTray({
     cv.width = Math.round(W * dpr);
     cv.height = Math.round(H * dpr);
     dirty.current = true;
+    const L = live.current;
+    if (L.open && L.sim && fittedFor.current !== scnIdRef.current && fitView())
+      fittedFor.current = scnIdRef.current;
   };
   const resizeRef = useRef(resize);
   resizeRef.current = resize;
