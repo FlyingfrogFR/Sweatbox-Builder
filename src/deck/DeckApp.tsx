@@ -48,6 +48,7 @@ import { SetupTray } from "./trays/SetupTray";
 import { FplnPoolTray } from "./trays/FplnPoolTray";
 import { BuildTray } from "./trays/BuildTray";
 import { PreviewTray } from "./trays/PreviewTray";
+import { statedIcao } from "../sim/cofrance";
 
 // Registers S1/S2 into the plugin registry (side-effect import kept for the
 // GROUND tray, which renders the registered S1 panel).
@@ -928,7 +929,7 @@ export default function DeckApp() {
             runways={runways}
             stars={stars}
             toast={toast}
-            icao={exportSettings.icao}
+            icao={statedIcao(scenario?.name, exportPinned, exportSettings.icao)}
           />
         </div>
 

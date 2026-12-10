@@ -45,6 +45,8 @@ interface Sim {
   tracks: E.Track[];
   kinds: string[];
   issues: any[];
+  /** Per aircraft: unresolved route points that are faults, and the tail beyond the file. */
+  splits: { head: any[]; tail: any[] }[];
   T: number;
   noNav: boolean;
 }
@@ -69,7 +71,8 @@ function computeSim(output: string, nav: E.Nav | null): Sim {
     const nearField = scn.ils.some((l: any) => E.distNM(a.lat, a.lon, l.lat, l.lon) < 12);
     return nearField && a.alt < 8000 ? "dep" : scn.ils.length && a.dest === top ? "arr" : "ovf";
   });
-  return { scn, routes, tracks, kinds, issues: checks(scn, nav, routes), T, noNav: !nav };
+  const splits = A.map((a: any, i: number) => splitUnresolved(a, routes[i], nav));
+  return { scn, routes, tracks, kinds, issues: checks(scn, nav, routes), splits, T, noNav: !nav };
 }
 
 /** A scenario's identity: its main airport, ILS lines and first controller.
@@ -698,7 +701,7 @@ export function PreviewTray({
     r = sim && sel >= 0 ? sim.routes[sel] : null;
   // Unresolved points of the selected route: real faults, and the route's
   // tail beyond the sector file (see sim/checks.ts).
-  const selSplit = a && r ? splitUnresolved(a, r) : { head: [], tail: [] };
+  const selSplit = (sim && sel >= 0 && sim.splits[sel]) || { head: [], tail: [] };
   const kv = (k: string, v: any) => (
     <div className="flex gap-2">
       <span className="w-[86px] flex-none text-tx7">{k}</span>
@@ -838,7 +841,11 @@ export function PreviewTray({
                     </button>
                   ))}
                 {sim && !issues.some((i) => i.level !== "info" || showNotes) && (
-                  <div className="text-tx7 px-1.5 py-1">Nothing found.</div>
+                  <div className="text-tx7 px-1.5 py-1">
+                    {nInfo > 0
+                      ? `No errors or warnings. ${nInfo} note${nInfo === 1 ? "" : "s"} behind NOTES.`
+                      : "Nothing found."}
+                  </div>
                 )}
               </div>
             </section>

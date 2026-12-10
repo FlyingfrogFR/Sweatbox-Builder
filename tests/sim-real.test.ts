@@ -133,7 +133,7 @@ describe.skipIf(!SECTORS)("real data (SBX_SECTORS)", () => {
         const nUnres = routes.reduce((n: number, r: any) => n + r.unresolved.length, 0),
           nSkip = routes.reduce((n: number, r: any) => n + r.skipped.length, 0);
         routes.forEach((r: any, i: number) => {
-          const { tail } = splitUnresolved(scn.aircraft[i], r);
+          const { tail } = splitUnresolved(scn.aircraft[i], r, pair.nav);
           const beyond = r.pts.length ? new Set(tail) : new Set();
           nBeyond += beyond.size;
           for (const u of r.unresolved)

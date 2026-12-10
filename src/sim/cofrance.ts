@@ -17,6 +17,7 @@
 // for the session — never written to localStorage (quota) or to disk, and
 // never added to the repository.
 import { httpFetch } from "../net/http";
+import { seedFromName } from "../core/exportSettings";
 
 export const RAW = "https://raw.githubusercontent.com/vaccfr/CoFrance-v2/main/";
 const D2R = Math.PI / 180;
@@ -554,27 +555,21 @@ export function drawMap(
   ctx.setLineDash([]);
 }
 
-/** The unit for a scenario. First the scenario's own ICAO when the deck knows
- *  it (the export plate: LFPG → that airport's unit, LFFF → that centre's
- *  maps) — a real Paris session lists only its NEIGHBOURS as controllers, so
- *  the callsigns alone picked Reims. Then, as in app.js: its most common
- *  airport when it has ILS lines, else the first four letters of a controller
- *  or pseudo-pilot callsign. */
+/** The unit for a scenario (autoUnit in app.js): its most common airport
+ *  when it has ILS lines; else the session's own ICAO when the deck knows it
+ *  (LFPG → that airport's unit, LFFF → that centre's maps); else the first
+ *  four letters of a controller or pseudo-pilot callsign.
+ *
+ *  The ICAO step is the deck's addition: an en-route session lists only its
+ *  NEIGHBOURS as controllers, so the callsigns alone gave a Paris session the
+ *  Reims maps. It comes after the ILS lines on purpose — what the scenario
+ *  itself says about its airport is better evidence than a name. */
 export function autoUnit(units: MapUnit[], scn: any, icao?: string): MapUnit | null {
   if (!units.length) return null;
-  const own = String(icao || "").toUpperCase();
-  const named =
-    own &&
-    (units.find((u) => u.key === own) ||
-      units.find((u) => u.acc === own && /UIR/.test(u.key)) ||
-      units.find((u) => u.acc === own && u.key === "_maps"));
-  if (named) return named;
-  if (!scn) return null;
-  const A = scn.aircraft,
-    cnt: Record<string, number> = {};
   let pick: MapUnit | undefined;
-  if (scn.ils.length) {
-    A.forEach((a: any) => {
+  if (scn && scn.ils.length) {
+    const cnt: Record<string, number> = {};
+    scn.aircraft.forEach((a: any) => {
       for (const k of [a.dest, a.origin]) if (k) cnt[k] = (cnt[k] || 0) + 1;
     });
     const order = Object.keys(cnt).sort((x, y) => cnt[y] - cnt[x]);
@@ -583,10 +578,18 @@ export function autoUnit(units: MapUnit[], scn: any, icao?: string): MapUnit | n
       if (pick) break;
     }
   }
-  if (!pick) {
+  const own = String(icao || "")
+    .trim()
+    .toUpperCase();
+  if (!pick && own)
+    pick =
+      units.find((u) => u.key === own) ||
+      units.find((u) => u.acc === own && /UIR/.test(u.key)) ||
+      units.find((u) => u.acc === own && u.key === "_maps");
+  if (!pick && scn) {
     const names = scn.controllers
       .map((c: any) => c.callsign)
-      .concat(A.map((a: any) => a.pseudo || ""));
+      .concat(scn.aircraft.map((a: any) => a.pseudo || ""));
     for (const n of names) {
       const acc = n.slice(0, 4).toUpperCase();
       pick =
@@ -596,4 +599,14 @@ export function autoUnit(units: MapUnit[], scn: any, icao?: string): MapUnit | n
     }
   }
   return pick || null;
+}
+
+/** The ICAO a session states for itself: the one typed on a pinned export
+ *  plate, else the one its slot name spells ("LFFF_2.3_CONFIG26", "LFPG
+ *  evening"). Never the plate's own guess from the controller callsigns —
+ *  that is the inference autoUnit already makes, with better evidence. */
+export function statedIcao(slotName: any, platePinned: boolean, plateIcao: any): string {
+  return String((platePinned ? plateIcao : seedFromName(slotName).icao) || "")
+    .trim()
+    .toUpperCase();
 }
