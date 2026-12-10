@@ -382,3 +382,131 @@ describe("destPoint", () => {
     expect(bearing(45, 0, la, lo)).toBeCloseTo(90, 0);
   });
 });
+
+// ------------------------------------------------- section 5, each pinned ----
+// Behaviours section 5 lists that items 1–8 above do not reach on their own.
+import { loadSeries, onRouteEnd } from "../src/sim/engine";
+
+describe("resolveRoute — nearest to the previous point, not the first defined", () => {
+  it("the near definition wins even when the far one comes first", () => {
+    const nav = emptyNav();
+    addFix(nav, "DUPE", 50.0, 1.0, "fix"); // far, defined first
+    addFix(nav, "DUPE", 45.0, 1.0, "fix");
+    const r = resolveRoute({ lat: 44.8, lon: 1.0, routeTokens: tokens("DUPE") }, nav);
+    expect([r.pts[0].lat, r.dupes[0].spread]).toEqual([45.0, 300]);
+  });
+
+  it("measures from the previous route point, not the spawn", () => {
+    const nav = emptyNav();
+    addFix(nav, "NEAR", 49.8, 1.0, "fix");
+    addFix(nav, "DUPE", 45.0, 1.0, "fix"); // nearer the spawn
+    addFix(nav, "DUPE", 50.0, 1.0, "fix"); // nearer NEAR
+    const r = resolveRoute({ lat: 44.8, lon: 1.0, routeTokens: tokens("NEAR DUPE") }, nav);
+    expect(r.pts.map((p: any) => p.lat)).toEqual([49.8, 50.0]);
+  });
+
+  it("skips non-U airway designators too (T163, A34)", () => {
+    const nav = emptyNav();
+    addFix(nav, "ASH", 45, 0, "vor");
+    addFix(nav, "NEVOL", 46, 0, "fix");
+    const r = resolveRoute(
+      { lat: 44.5, lon: 0, routeTokens: tokens("ASH UN858 T163 A34 NEVOL") },
+      nav,
+    );
+    expect(r.pts.map((p: any) => p.name)).toEqual(["ASH", "NEVOL"]);
+    expect(r.unresolved).toEqual([]);
+    expect(r.skipped.map((s: any) => s.name)).toEqual(["UN858", "T163", "A34"]);
+  });
+});
+
+describe("parseScenario — the route is the last $FP field when $ROUTE is absent", () => {
+  it("takes the tokens, speed/level suffix levels included, from the flight plan", () => {
+    const scn = parseScenario(
+      [
+        "@N:AFR1:1000:1:45.0:0.0:18000:0:1036:0",
+        "$FPAFR1:*A:I:A320:420:LFPG:0000:0000:35000:LFBO:00:00:0:0::/v/:ALPHA DCT BRAVO/N0450F240",
+      ].join("\n"),
+    );
+    const a = scn.aircraft[0];
+    expect(a.routeFromFp).toBe(true);
+    expect(a.routeTokens).toEqual([
+      { name: "ALPHA", alt: null },
+      { name: "BRAVO", alt: null }, // "N0450F240" is not a number: no level
+    ]);
+  });
+});
+
+describe("simulate — FIX/altitude constraints and five minutes straight on", () => {
+  it("a level written on a route point is met there without REQALT", () => {
+    const P2alt = { ...P2, alt: 6000 };
+    const tr = simulate(flyer(), { pts: [P1, P2alt, P3] }, { dt: 2 });
+    const k = Array.from(tr.wp!).findIndex((w) => w >= 2);
+    expect(Math.abs(tr.alt![k] - 6000)).toBeLessThan(600);
+  });
+
+  it("flies straight on for five minutes after the last fix, then stops", () => {
+    const tr = simulate(flyer(), { pts: [P1, P2, P3] }, { dt: 2 });
+    const after = tr.n - 1 - tr.endStep; // steps after the last fix
+    expect(after).toBeGreaterThanOrEqual(150);
+    expect(after).toBeLessThanOrEqual(152);
+    const k = tr.endStep;
+    expect(tr.hdg![tr.n - 1]).toBeCloseTo(tr.hdg![k + 2], 0); // no more turning
+  });
+});
+
+describe("only traffic still on its route counts", () => {
+  it("probeConflicts ignores a loss that happens only after one track left its route", () => {
+    // A (A320) reaches its only fix 6 NM ahead, then flies on, off-route; B, a
+    // DR40 (piston), sits 18 NM ahead on the same line. A catches B only
+    // off-route. (Not a C172: the engine's heavy pattern C17 — the C-17 —
+    // also matches C172, a quirk of the ported table reported to Pierre.)
+    const A = simulate(flyer(), { pts: [{ name: "Q", lat: 45.1, lon: 0, alt: null }] }, { dt: 2 });
+    const B = simulate(
+      flyer({ lat: 45.3, type: "DR40" }),
+      { pts: [{ name: "FAR", lat: 47, lon: 0, alt: null }] },
+      { dt: 2 },
+    );
+    expect(probeConflicts([A, B], { latSep: 5, vertSep: 1000 })).toHaveLength(0);
+    // Control: the same A kept on a route through B's line does lose 5 NM.
+    const A2 = simulate(flyer(), { pts: [{ name: "FAR", lat: 47, lon: 0, alt: null }] }, { dt: 2 });
+    expect(probeConflicts([A2, B], { latSep: 5, vertSep: 1000 }).length).toBeGreaterThan(0);
+  });
+
+  it("loadSeries counts a track up to the end of its route only", () => {
+    const tr: any = { t0: 0, dt: 2, n: 300, endStep: 60 }; // on route until 120 s
+    expect(onRouteEnd(tr)).toBe(120);
+    expect(loadSeries([tr], 600, 60)).toEqual([1, 1, 1, 0, 0, 0, 0, 0, 0, 0]);
+  });
+});
+
+describe("lint — the other side of each rule", () => {
+  it("a heading field above 4148 is an error even when it is a multiple of 4", () => {
+    const got = issues({ f9: "4152" });
+    expect(got.map((i: any) => i.msg)).toContainEqual(
+      expect.stringMatching(/^Heading field \(9\) is 4152/),
+    );
+  });
+  it("field 10 not 0 is caught as well as field 8", () => {
+    const scn = parseScenario(block().replace(":1036:0", ":1036:1"));
+    const routes = scn.aircraft.map((a: any) => resolveRoute(a, lintNav(), scn));
+    const got = lint(scn, lintNav(), routes).filter((i: any) => i.level !== "info");
+    expect(got.map((i: any) => i.msg)).toEqual([expect.stringMatching(/^Fields 8 and 10/)]);
+  });
+  it("a spawn within 1 NM of the second route point is an error", () => {
+    // Just short of BRAVO, heading back to ALPHA (270°: round(270 × 2.88) × 4).
+    const got = issues({ lon: 30 * lonNM(45) - 0.5 * lonNM(45), f9: "3112" });
+    expect(got.map((i: any) => i.msg)).toEqual([
+      expect.stringMatching(/^Spawns 0\.5 NM from BRAVO/),
+    ]);
+  });
+  it("a two-letter equipment suffix is a warning", () => {
+    expect(issues({ acft: "A320/LB" }).map((i: any) => i.msg)).toEqual([
+      expect.stringMatching(/^Equipment suffix "LB"/),
+    ]);
+  });
+  it("just inside each threshold raises nothing", () => {
+    expect(issues({ lon: W(1.2) })).toEqual([]); // 1.2 NM from ALPHA
+    expect(issues({ f9: String(Math.round(115 * 2.88) * 4) })).toEqual([]); // 25° off
+    expect(issues({ acft: "A320/L" })).toEqual([]);
+  });
+});

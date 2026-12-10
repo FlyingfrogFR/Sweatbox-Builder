@@ -71,6 +71,25 @@ function computeSim(output: string, nav: E.Nav | null): Sim {
   return { scn, routes, tracks, kinds, issues: E.lint(scn, nav, routes), T, noNav: !nav };
 }
 
+/** A scenario's identity: its main airport, ILS lines and first controller.
+ *  A recompute of the same scenario (an edit, the pseudo-pilot) keeps the
+ *  view, the selection, the playhead and the user's overrides; another
+ *  scenario starts fresh. */
+function identityOf(scn: any) {
+  const cnt: Record<string, number> = {};
+  for (const a of scn.aircraft)
+    for (const k of [a.dest, a.origin]) if (k) cnt[k] = (cnt[k] || 0) + 1;
+  const top = Object.keys(cnt).sort((x, y) => cnt[y] - cnt[x] || x.localeCompare(y))[0] || "";
+  return [
+    top,
+    scn.ils
+      .map((l: any) => l.name)
+      .sort()
+      .join(","),
+    scn.controllers[0]?.callsign || "",
+  ].join("|");
+}
+
 export function PreviewTray({
   open,
   close,
@@ -95,11 +114,14 @@ export function PreviewTray({
     return s;
   }, [open, output, waypoints, airports, runways, stars]);
 
+  const scnId = useMemo(() => (sim ? identityOf(sim.scn) : ""), [sim]);
+
   // Separation minimum: 3 NM with ILS lines, else 5 NM (both with 1000 ft).
+  // Set per scenario; a choice made while it is edited stays.
   const [sep, setSep] = useState(5);
   useEffect(() => {
     if (sim) setSep(sim.scn.ils.length ? 3 : 5);
-  }, [sim]);
+  }, [scnId]); // eslint-disable-line react-hooks/exhaustive-deps
   const flying = useMemo(() => (sim ? sim.tracks.map((t, i) => (t.n ? i : -1)) : []), [sim]);
   const conflicts = useMemo(() => {
     if (!sim) return [];
@@ -134,17 +156,19 @@ export function PreviewTray({
       .then((man) => setMaps({ status: "ready", units: M.buildUnits(man) }))
       .catch(() => setMaps({ status: "offline", units: [] }));
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [unitPick, setUnitPick] = useState<string | null>(null); // user override (label)
-  const unit = useMemo(() => {
+  // The unit follows the scenario; a choice in the select overrides it for
+  // that scenario only.
+  const [unitPick, setUnitPick] = useState<{ id: string; label: string } | null>(null);
+  const autoPick = useMemo(() => {
     const us = maps.units;
     if (!us.length) return null;
-    return (
-      (unitPick && us.find((u) => u.label === unitPick)) ||
-      M.autoUnit(us, sim?.scn) ||
-      us.find((u) => u.key === "LFPG") ||
-      us[0]
-    );
-  }, [maps.units, unitPick, sim]);
+    return M.autoUnit(us, sim?.scn) || us.find((u) => u.key === "LFPG") || us[0];
+  }, [maps.units, sim]);
+  const picked = unitPick && unitPick.id === scnId ? unitPick.label : "";
+  const unit = useMemo(
+    () => (picked && maps.units.find((u) => u.label === picked)) || autoPick,
+    [maps.units, picked, autoPick],
+  );
   const layers = useMemo(() => (unit ? M.layersFor(unit) : []), [unit]);
   const [layersReady, setLayersReady] = useState(0);
   useEffect(() => {
@@ -167,7 +191,7 @@ export function PreviewTray({
   // Runways in use: inferred from the scenario's ILS lines; the user can override.
   const derivedRw = useMemo(() => M.deriveRunways(rules, sim?.scn.ils || []), [rules, sim]);
   const [rwPick, setRwPick] = useState<M.ActiveRunways | null>(null);
-  useEffect(() => setRwPick(null), [unit, sim]);
+  useEffect(() => setRwPick(null), [unit, scnId]);
   const rw = rwPick || derivedRw;
   const rwIcaos = Object.keys(rules.rw).sort();
   const mainIcao =
@@ -202,11 +226,24 @@ export function PreviewTray({
   useEffect(() => {
     if (!open) setPlaying(false);
   }, [open]);
+  // Another scenario starts from the top with nothing selected; the same one
+  // recomputed keeps the playhead (clamped) and the selection, by callsign.
+  const prevSim = useRef<{ id: string; sim: Sim | null }>({ id: "", sim: null });
   useEffect(() => {
-    // A new scenario starts from the top with nothing selected.
-    tRef.current = Math.min(tRef.current, sim?.T || 0);
-    setSel(-1);
-  }, [sim]);
+    const prev = prevSim.current;
+    prevSim.current = { id: scnId, sim };
+    if (!sim) return;
+    if (prev.id !== scnId) {
+      tRef.current = 0;
+      setSel(-1);
+      return;
+    }
+    tRef.current = Math.min(tRef.current, sim.T);
+    setSel((i) => {
+      const cs = prev.sim?.scn.aircraft[i]?.callsign;
+      return cs ? sim.scn.aircraft.findIndex((a: any) => a.callsign === cs) : -1;
+    });
+  }, [sim, scnId]);
 
   // ---------- canvases ----------
   const boxRef = useRef<HTMLDivElement>(null);
@@ -293,20 +330,22 @@ export function PreviewTray({
   }, []);
 
   // Frame the scenario when it (or the tray) first shows.
-  const fittedFor = useRef<Sim | null>(null);
+  // Once per scenario: a recompute of the same one keeps the user's view.
+  const fittedFor = useRef("");
   useEffect(() => {
-    if (!open || !sim || fittedFor.current === sim) return;
+    if (!open || !sim || fittedFor.current === scnId) return;
     const id = requestAnimationFrame(() => {
       fitView();
-      fittedFor.current = sim;
+      fittedFor.current = scnId;
     });
     return () => cancelAnimationFrame(id);
-  }, [open, sim, fitView]);
+  }, [open, sim, scnId, fitView]);
 
   // ---------- drawing (drawIls / drawRoute / drawTraffic / drawTimeline) ----------
   const draw = () => {
     const cv = cvRef.current;
     if (!cv) return;
+    if ((window.devicePixelRatio || 1) !== size.current.dpr) resize();
     const ctx = cv.getContext("2d");
     if (!ctx) return;
     const { dpr } = size.current;
@@ -480,20 +519,27 @@ export function PreviewTray({
   const drawRef = useRef(draw);
   drawRef.current = draw;
 
-  // Size the scope to its box, honouring devicePixelRatio.
+  // Size the scope to its box, honouring devicePixelRatio — also when only
+  // that changes (the window moved to another display): draw() checks it.
+  const resize = () => {
+    const box = boxRef.current,
+      cv = cvRef.current;
+    if (!box || !cv) return;
+    const dpr = window.devicePixelRatio || 1,
+      W = box.clientWidth,
+      H = box.clientHeight;
+    size.current = { W, H, dpr };
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+    dirty.current = true;
+  };
+  const resizeRef = useRef(resize);
+  resizeRef.current = resize;
   useEffect(() => {
     const box = boxRef.current,
       cv = cvRef.current;
     if (!box || !cv) return;
-    const ro = new ResizeObserver(() => {
-      const dpr = window.devicePixelRatio || 1,
-        W = box.clientWidth,
-        H = box.clientHeight;
-      size.current = { W, H, dpr };
-      cv.width = Math.round(W * dpr);
-      cv.height = Math.round(H * dpr);
-      dirty.current = true;
-    });
+    const ro = new ResizeObserver(() => resizeRef.current());
     ro.observe(box);
     if (tlRef.current) ro.observe(tlRef.current);
     return () => ro.disconnect();
@@ -613,7 +659,9 @@ export function PreviewTray({
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const tg = e.target as HTMLElement;
-      if (tg?.closest?.("input,select,textarea")) return;
+      // The tray's own time slider keeps the keys (its native 1 s arrow
+      // step is replaced by the tray's 30 s / 5 min).
+      if (tg?.closest?.("input,select,textarea") && tg !== seekRef.current) return;
       if (e.code === "Space") {
         e.preventDefault();
         togglePlay();
@@ -652,13 +700,17 @@ export function PreviewTray({
       headExtra={
         <span className="flex items-center gap-2 ml-1.5 min-w-0">
           <select
-            value={unit?.label || ""}
-            onChange={(e) => setUnitPick(e.target.value)}
+            value={picked}
+            onChange={(e) =>
+              setUnitPick(e.target.value ? { id: scnId, label: e.target.value } : null)
+            }
             disabled={!maps.units.length}
             className={`${INPUT} w-[170px]`}
             title="CoFrance map unit — taken from the scenario; choose another to override"
           >
-            {!maps.units.length && <option value="">no maps</option>}
+            <option value="">
+              {maps.units.length ? `auto · ${autoPick?.label || ""}` : "no maps"}
+            </option>
             {maps.units.map((u) => (
               <option key={u.label} value={u.label}>
                 {u.label}
@@ -752,7 +804,6 @@ export function PreviewTray({
               <div className="flex flex-col gap-0.5">
                 {issues
                   .filter((i) => i.level !== "info" || showNotes)
-                  .slice(0, 300)
                   .map((i, k) => (
                     <button
                       key={k}

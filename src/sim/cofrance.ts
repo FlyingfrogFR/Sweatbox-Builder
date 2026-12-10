@@ -57,10 +57,18 @@ const FILES = new Map<string, MapFile>();
 /** The CoFrance manifest; throws when unreachable so the caller can retry. */
 export async function loadManifest(): Promise<any> {
   if (manifest) return manifest;
-  const r = await httpFetch(RAW + "maps/manifest.json");
-  if (!r.ok) throw new Error(`CoFrance manifest ${r.status}`);
-  manifest = await r.json();
-  return manifest;
+  // Give up after 4 s, as the prototype did: a black-holed network then reads
+  // "unreachable" and the next open retries, instead of "Loading…" for good.
+  const ac = new AbortController(),
+    timer = setTimeout(() => ac.abort(), 4000);
+  try {
+    const r = await httpFetch(RAW + "maps/manifest.json", { signal: ac.signal });
+    if (!r.ok) throw new Error(`CoFrance manifest ${r.status}`);
+    manifest = await r.json();
+    return manifest;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 /** Fetch the layers not yet cached. A layer that fails is simply missing. */
 export async function loadLayers(paths: string[]) {
