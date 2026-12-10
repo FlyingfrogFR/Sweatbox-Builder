@@ -17,7 +17,6 @@
 // for the session — never written to localStorage (quota) or to disk, and
 // never added to the repository.
 import { httpFetch } from "../net/http";
-import { seedFromName } from "../core/exportSettings";
 
 export const RAW = "https://raw.githubusercontent.com/vaccfr/CoFrance-v2/main/";
 const D2R = Math.PI / 180;
@@ -563,7 +562,13 @@ export function drawMap(
  *  The ICAO step is the deck's addition: an en-route session lists only its
  *  NEIGHBOURS as controllers, so the callsigns alone gave a Paris session the
  *  Reims maps. It comes after the ILS lines on purpose — what the scenario
- *  itself says about its airport is better evidence than a name. */
+ *  itself says about its airport is better evidence than a name.
+ *
+ *  The deck passes the ICAO its SLOT NAME spells ("LFFF_2.3_CONFIG26", "LFPG
+ *  evening") and nothing else. Not the export plate's ICAO: on an unnamed
+ *  slot that is the plate's own guess from the controller callsigns, and any
+ *  plate edit (a pseudo-pilot toggle, a custom file name) pins that guess, so
+ *  a pinned plate does not prove the ICAO was typed. */
 export function autoUnit(units: MapUnit[], scn: any, icao?: string): MapUnit | null {
   if (!units.length) return null;
   let pick: MapUnit | undefined;
@@ -599,14 +604,4 @@ export function autoUnit(units: MapUnit[], scn: any, icao?: string): MapUnit | n
     }
   }
   return pick || null;
-}
-
-/** The ICAO a session states for itself: the one typed on a pinned export
- *  plate, else the one its slot name spells ("LFFF_2.3_CONFIG26", "LFPG
- *  evening"). Never the plate's own guess from the controller callsigns —
- *  that is the inference autoUnit already makes, with better evidence. */
-export function statedIcao(slotName: any, platePinned: boolean, plateIcao: any): string {
-  return String((platePinned ? plateIcao : seedFromName(slotName).icao) || "")
-    .trim()
-    .toUpperCase();
 }

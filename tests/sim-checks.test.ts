@@ -4,8 +4,8 @@
 import { describe, it, expect } from "vitest";
 import { emptyNav, addFix, parseScenario, resolveRoute, lint } from "../src/sim/engine";
 import { checks, splitUnresolved } from "../src/sim/checks";
-import { autoUnit, buildUnits, statedIcao } from "../src/sim/cofrance";
-import { deriveExportSettings } from "../src/core/exportSettings";
+import { autoUnit, buildUnits } from "../src/sim/cofrance";
+import { deriveExportSettings, seedFromName } from "../src/core/exportSettings";
 
 // ALPHA, BRAVO and CHARL are in the "sector file"; everything else is not.
 const nav = () => {
@@ -314,37 +314,62 @@ describe("autoUnit — ILS lines first, then the session's own ICAO, then the ca
   });
 });
 
-describe("statedIcao — what the deck hands to autoUnit", () => {
+describe("the ICAO the deck hands to autoUnit — the slot name's, never the plate's", () => {
+  const units = buildUnits({
+    version: "1",
+    LFFF: { _maps: ["0_Fond_Secteur"], LFPG: ["0_EGA_Paris"] },
+    LFEE: { _maps: ["Carte_Trajectoires_UIR"] },
+    LFBB: { "LFBB-FIR": ["0_FIR"], "LFBB-UIR": ["0_UIR"], LFBO: ["0_CCA"] },
+  });
   const known = new Set(["LFPG", "LFPO", "LFBO"]);
-  // The deck's own derivation, as DeckApp calls it.
-  const from = (scenario: any) => {
-    const { settings, pinned } = deriveExportSettings(scenario, {}, known);
-    return statedIcao(scenario.name, pinned, settings.icao);
-  };
   const ctl = (...cs: string[]) => cs.map((callsign) => ({ callsign, freq: "120.000" }));
-
-  it("an unnamed slot states nothing: the plate's guess from the controllers is left out", () => {
-    // deriveExportSettings fills the plate with LFPG here.
-    expect(from({ name: "Untitled", controllers: ctl("LFPG_APP", "LFPO_APP") })).toBe("");
-    expect(from({ name: "Evening rush", controllers: ctl("LFFF_CTR") })).toBe("");
-  });
-  it("a slot name that spells an ICAO states it, in full or loosely", () => {
-    expect(from({ name: "LFFF_2.3_CONFIG26", controllers: ctl("LFEE_CTR") })).toBe("LFFF");
-    // Loose name: the plate itself prefers the controller that is an airport (LFPG).
-    expect(from({ name: "LFFF Paris ACC", controllers: ctl("LFPG_APP") })).toBe("LFFF");
-    expect(from({ name: "lfbo north", controllers: [] })).toBe("LFBO");
-  });
-  it("a pinned plate states its own ICAO, whatever the slot is called", () => {
-    const pinned = {
-      name: "Untitled",
-      controllers: ctl("LFEE_CTR"),
-      exportSettings: { ...deriveExportSettings({ name: "x" }, {}, known).settings, icao: "lfff" },
+  // An en-route session (no ILS lines) as the deck holds it, and the unit PREVIEW opens on.
+  const open = (slot: any) => {
+    const scn = {
+      ils: [],
+      aircraft: [{ origin: "EGKK", dest: "LIRF", pseudo: "" }],
+      controllers: slot.controllers,
     };
-    expect(deriveExportSettings(pinned, {}, known).pinned).toBe(true);
-    expect(from(pinned)).toBe("LFFF");
+    const u = autoUnit(units, scn, seedFromName(slot.name).icao || "");
+    return u ? u.label : null;
+  };
+  const before = (slot: any) => {
+    const scn = { ils: [], aircraft: [{ origin: "EGKK", dest: "LIRF", pseudo: "" }], ...slot };
+    const u = autoUnit(units, scn);
+    return u ? u.label : null;
+  };
+
+  it("a slot named after the file convention opens on its own centre, not a neighbour's", () => {
+    const slot = { name: "LFFF_2.3_CONFIG26", controllers: ctl("LON_S_CTR", "LFEE_CTR") };
+    expect(before(slot)).toBe("LFEE · ACC maps");
+    expect(open(slot)).toBe("LFFF · ACC maps");
   });
-  it("copes with a missing name and a missing ICAO", () => {
-    expect(statedIcao(undefined, false, "LFPG")).toBe("");
-    expect(statedIcao("LFPG evening", true, undefined)).toBe("");
+  it("a loose name counts too, and an airport name picks the airport", () => {
+    expect(open({ name: "LFFF Paris ACC", controllers: ctl("LFEE_CTR", "LFPG_APP") })).toBe(
+      "LFFF · ACC maps",
+    );
+    expect(open({ name: "lfbo north", controllers: ctl("LFBB_CTR") })).toBe("LFBB · LFBO");
+    expect(open({ name: "LFBB_1_1_NORTH32", controllers: ctl("LFMM_CTR") })).toBe(
+      "LFBB · LFBB-UIR",
+    );
+  });
+  it("a name that spells no ICAO, or no unit, changes nothing", () => {
+    for (const name of ["Untitled", "Evening rush", "Test session", "Nice approach", "", null]) {
+      const slot = { name, controllers: ctl("LFPG_APP", "LFEE_CTR", "LFFF_CTR") };
+      expect(open(slot)).toBe(before(slot));
+    }
+  });
+  it("the plate's ICAO is not used: pinned by an unrelated edit, it is only the plate's guess", () => {
+    // What DeckApp.setExport stores when the mentor toggles the pseudo-pilot:
+    // every derived token is pinned, the guessed ICAO (LFPG) included.
+    const slot: any = { name: "Untitled", controllers: ctl("LFFF_E_CTR", "LFEE_CTR", "LFPG_APP") };
+    const derived = deriveExportSettings(slot, {}, known);
+    expect([derived.pinned, derived.settings.icao]).toEqual([false, "LFPG"]);
+    slot.exportSettings = { ...derived.settings, autoAssign: !derived.settings.autoAssign };
+    const pinned = deriveExportSettings(slot, {}, known);
+    expect([pinned.pinned, pinned.settings.icao]).toEqual([true, "LFPG"]);
+    // PREVIEW opens where it did before the plate was touched.
+    expect(open(slot)).toBe("LFFF · ACC maps");
+    expect(open(slot)).toBe(before(slot));
   });
 });
