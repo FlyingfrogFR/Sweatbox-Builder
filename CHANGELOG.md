@@ -38,9 +38,9 @@ in the update prompt.
   and you can switch it.
 - **The map follows the session.** With ILS lines, PREVIEW opens on the
   airport most of the traffic uses and marks the runways in use from those
-  lines. Without them it opens on the centre or airport the slot name or
-  the export plate states (a slot named `LFFF_2.3_CONFIG26` opens on the
-  Paris ACC maps), and only then guesses from the controller callsigns.
+  lines. Without them it opens on the centre or airport the slot name
+  spells (a slot named `LFFF_2.3_CONFIG26` opens on the Paris ACC maps),
+  and only then guesses from the controller callsigns.
   The unit menu and the runway summary let you choose otherwise; **FIT**
   frames the whole scenario.
 - The maps are the vACC's public CoFrance maps, fetched when you open
