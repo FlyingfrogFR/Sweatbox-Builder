@@ -1,0 +1,990 @@
+// PreviewTray.tsx — PREVIEW: replay the scenario the deck is about to export,
+// without EuroScope (PREVIEW tray v1). It parses the exact .scn text EXPORT
+// would write, flies every aircraft along its $ROUTE on the CoFrance-v2 radar
+// background, lists the scenario's faults and the separation losses that
+// happen if nobody intervenes, and scrubs time with one slider at ×1–×16.
+//
+// Read-only: the tray never changes the scenario or the navdata. It is Stage
+// 1 — a tester, not a simulator the trainee controls. Drawing is ported from
+// the standalone scenario tester (app.js); the engine is src/sim/engine.ts.
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Tray } from "../Tray";
+import { DeckKey, Latch } from "../ui";
+import * as E from "../../sim/engine";
+import { navFromDeck } from "../../sim/navFromDeck";
+import { checks, splitUnresolved } from "../../sim/checks";
+import * as M from "../../sim/cofrance";
+
+const D2R = Math.PI / 180;
+const SPEEDS = [1, 2, 4, 8, 16];
+// Scope colours: CoFrance's, not the deck's.
+const COL: Record<string, string> = {
+  arr: "#63BBD9",
+  dep: "#D597A3",
+  ovf: "#CDCDCD",
+  off: "#7d868a",
+  sel: "#ffffff",
+};
+const INPUT =
+  "h-8 bg-inset border border-bd3 rounded-md px-2 font-mono text-[11.5px] text-tx1 outline-none focus:border-cy-fg";
+const HEAD = "text-[9.5px] font-bold tracking-[0.1em] text-tx8";
+const fmtT = (s: number) => {
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600),
+    m = Math.floor((s % 3600) / 60),
+    x = s % 60;
+  return (h ? h + ":" : "") + String(m).padStart(2, "0") + ":" + String(x).padStart(2, "0");
+};
+const altStr = (a: number) =>
+  (a >= 5000 ? "F" : "A") + String(Math.round(a / 100)).padStart(3, "0");
+
+// ---------- computation (recompute() in app.js) ----------
+interface Sim {
+  scn: any;
+  routes: any[];
+  tracks: E.Track[];
+  kinds: string[];
+  issues: any[];
+  /** Per aircraft: unresolved route points that are faults, and the tail beyond the file. */
+  splits: { head: any[]; tail: any[] }[];
+  T: number;
+  noNav: boolean;
+}
+function computeSim(output: string, nav: E.Nav | null): Sim {
+  const scn = E.parseScenario(output || "");
+  const A = scn.aircraft;
+  const routes = A.map((a: any) => E.resolveRoute(a, nav, scn));
+  const tracks: E.Track[] = A.map((a: any, i: number) =>
+    isFinite(a.lat) && isFinite(a.lon)
+      ? E.simulate(a, routes[i], { dt: 2 })
+      : { t0: Math.round(a.start * 60), dt: 2, n: 0, endStep: -1 },
+  );
+  let T = 60;
+  for (const tr of tracks) T = Math.max(T, tr.t0 + tr.n * tr.dt);
+  T = Math.ceil(T / 60) * 60;
+  const freq: Record<string, number> = {};
+  A.forEach((a: any) => {
+    if (a.dest) freq[a.dest] = (freq[a.dest] || 0) + 1;
+  });
+  const top = Object.keys(freq).sort((x, y) => freq[y] - freq[x])[0];
+  const kinds = A.map((a: any) => {
+    const nearField = scn.ils.some((l: any) => E.distNM(a.lat, a.lon, l.lat, l.lon) < 12);
+    return nearField && a.alt < 8000 ? "dep" : scn.ils.length && a.dest === top ? "arr" : "ovf";
+  });
+  const splits = A.map((a: any, i: number) => splitUnresolved(a, routes[i], nav));
+  return { scn, routes, tracks, kinds, issues: checks(scn, nav, routes), splits, T, noNav: !nav };
+}
+
+/** A scenario's identity: its main airport, ILS lines and first controller.
+ *  A recompute of the same scenario (an edit, the pseudo-pilot) keeps the
+ *  view, the selection, the playhead and the user's overrides; another
+ *  scenario starts fresh. */
+function identityOf(scn: any) {
+  const cnt: Record<string, number> = {};
+  for (const a of scn.aircraft)
+    for (const k of [a.dest, a.origin]) if (k) cnt[k] = (cnt[k] || 0) + 1;
+  const top = Object.keys(cnt).sort((x, y) => cnt[y] - cnt[x] || x.localeCompare(y))[0] || "";
+  return [
+    top,
+    scn.ils
+      .map((l: any) => l.name)
+      .sort()
+      .join(","),
+    scn.controllers[0]?.callsign || "",
+  ].join("|");
+}
+
+export function PreviewTray({
+  open,
+  close,
+  output,
+  waypoints,
+  airports,
+  runways,
+  stars,
+  toast,
+  icao,
+}: any) {
+  // ---------- the replay, recomputed only while open (the last one kept) ----------
+  const lastSim = useRef<{ key: any[]; sim: Sim } | null>(null);
+  const sim: Sim | null = useMemo(() => {
+    if (!open) return lastSim.current?.sim || null;
+    const key = [output, waypoints, airports, runways, stars];
+    if (lastSim.current && lastSim.current.key.every((k, i) => k === key[i]))
+      return lastSim.current.sim;
+    const hasNav = (waypoints || []).length > 0 || (airports || []).length > 0;
+    const nav = hasNav ? navFromDeck(waypoints, airports, runways, stars) : null;
+    const s = computeSim(output, nav);
+    lastSim.current = { key, sim: s };
+    return s;
+  }, [open, output, waypoints, airports, runways, stars]);
+
+  const scnId = useMemo(() => (sim ? identityOf(sim.scn) : ""), [sim]);
+
+  // Separation minimum: 3 NM with ILS lines, else 5 NM (both with 1000 ft).
+  // Set per scenario; a choice made while it is edited stays.
+  const [sep, setSep] = useState(5);
+  useEffect(() => {
+    if (sim) setSep(sim.scn.ils.length ? 3 : 5);
+  }, [scnId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const flying = useMemo(() => (sim ? sim.tracks.map((t, i) => (t.n ? i : -1)) : []), [sim]);
+  const conflicts = useMemo(() => {
+    if (!sim) return [];
+    const idx = flying.filter((i) => i >= 0);
+    return E.probeConflicts(
+      idx.map((i) => sim.tracks[i]),
+      { latSep: sep, vertSep: 1000 },
+    ).map((c: any) => ({ ...c, a: idx[c.a], b: idx[c.b] }));
+  }, [sim, sep, flying]);
+  const load = useMemo(
+    () =>
+      sim
+        ? E.loadSeries(
+            sim.tracks.filter((t) => t.n),
+            sim.T,
+            60,
+          )
+        : [],
+    [sim],
+  );
+
+  // ---------- maps ----------
+  const [maps, setMaps] = useState<{ status: string; units: M.MapUnit[] }>({
+    status: "idle",
+    units: [],
+  });
+  useEffect(() => {
+    if (!open || maps.status === "ready" || maps.status === "loading") return;
+    // Unreachable last time: retry on this open.
+    setMaps((m) => ({ ...m, status: "loading" }));
+    M.loadManifest()
+      .then((man) => setMaps({ status: "ready", units: M.buildUnits(man) }))
+      .catch(() => setMaps({ status: "offline", units: [] }));
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The unit follows the scenario; a choice in the select overrides it for
+  // that scenario only.
+  const [unitPick, setUnitPick] = useState<{ id: string; label: string } | null>(null);
+  const autoPick = useMemo(() => {
+    const us = maps.units;
+    if (!us.length) return null;
+    return M.autoUnit(us, sim?.scn, icao) || us.find((u) => u.key === "LFPG") || us[0];
+  }, [maps.units, sim, icao]);
+  const picked = unitPick && unitPick.id === scnId ? unitPick.label : "";
+  const unit = useMemo(
+    () => (picked && maps.units.find((u) => u.label === picked)) || autoPick,
+    [maps.units, picked, autoPick],
+  );
+  const layers = useMemo(() => (unit ? M.layersFor(unit) : []), [unit]);
+  const [layersReady, setLayersReady] = useState(0);
+  useEffect(() => {
+    if (!open || !layers.length) return;
+    let live = true;
+    // Every layer of the unit, shown or not: runway and sector activation
+    // rules often live in layers that are off by default.
+    M.loadLayers(layers.map((l) => l.path)).then(() => {
+      if (live) setLayersReady((n) => n + 1);
+    });
+    return () => {
+      live = false;
+    };
+  }, [open, layers]);
+  const rules = useMemo(() => M.collectRules(layers), [layers, layersReady]); // eslint-disable-line react-hooks/exhaustive-deps
+  const feats = useMemo(
+    () => M.buildFeats(layers, new Set(layers.filter((l) => l.on).map((l) => l.path))),
+    [layers, layersReady], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  // Runways in use: inferred from the scenario's ILS lines; the user can override.
+  const derivedRw = useMemo(() => M.deriveRunways(rules, sim?.scn.ils || []), [rules, sim]);
+  const [rwPick, setRwPick] = useState<M.ActiveRunways | null>(null);
+  useEffect(() => setRwPick(null), [unit, scnId]);
+  const rw = rwPick || derivedRw;
+  const rwIcaos = Object.keys(rules.rw).sort();
+  const mainIcao =
+    rwIcaos.find((i) => rw[i]?.arr.length && unit?.key === i) ||
+    rwIcaos.find((i) => rw[i]?.arr.length);
+  const rwSummary = mainIcao
+    ? `${mainIcao} landing ${rw[mainIcao].arr.join(" ") || "none"}` +
+      (rw[mainIcao].dep.length ? `, departing ${rw[mainIcao].dep.join(" ")}` : "")
+    : "no runway configuration";
+  const [rwOpen, setRwOpen] = useState(false);
+  const toggleRw = (icao: string, role: "arr" | "dep", r: string) => {
+    const next: M.ActiveRunways = JSON.parse(JSON.stringify(rw));
+    const cur = (next[icao] = next[icao] || { arr: [], dep: [] })[role];
+    const k = cur.indexOf(r);
+    k >= 0 ? cur.splice(k, 1) : cur.push(r);
+    setRwPick(next);
+  };
+
+  // ---------- playback ----------
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState(1);
+  const [sel, setSel] = useState(-1);
+  const [showNotes, setShowNotes] = useState(false);
+  const tRef = useRef(0);
+  const dirty = useRef(true);
+  const viewRef = useRef({ center: [46.6, 2.4], refLat: 46.6, zoom: 5 });
+  const live = useRef<any>({});
+  live.current = { sim, conflicts, load, feats, rw, rules, sel, playing, speed, flying, open };
+  useEffect(() => {
+    dirty.current = true;
+  });
+  useEffect(() => {
+    if (!open) setPlaying(false);
+  }, [open]);
+  // Another scenario starts from the top with nothing selected; the same one
+  // recomputed keeps the playhead (clamped) and the selection, by callsign.
+  const prevSim = useRef<{ id: string; sim: Sim | null }>({ id: "", sim: null });
+  useEffect(() => {
+    const prev = prevSim.current;
+    prevSim.current = { id: scnId, sim };
+    if (!sim) return;
+    if (prev.id !== scnId) {
+      tRef.current = 0;
+      setSel(-1);
+      return;
+    }
+    tRef.current = Math.min(tRef.current, sim.T);
+    setSel((i) => {
+      const cs = prev.sim?.scn.aircraft[i]?.callsign;
+      return cs ? sim.scn.aircraft.findIndex((a: any) => a.callsign === cs) : -1;
+    });
+  }, [sim, scnId]);
+
+  // ---------- canvases ----------
+  const boxRef = useRef<HTMLDivElement>(null);
+  const cvRef = useRef<HTMLCanvasElement>(null);
+  const tlRef = useRef<HTMLCanvasElement>(null);
+  const seekRef = useRef<HTMLInputElement>(null);
+  const clockRef = useRef<HTMLSpanElement>(null);
+  const flyRef = useRef<HTMLSpanElement>(null);
+  const size = useRef({ W: 0, H: 0, dpr: 1 });
+  const hits = useRef<{ i: number; x: number; y: number }[]>([]);
+
+  const curView = () => {
+    const { W, H } = size.current,
+      v = viewRef.current;
+    return M.view(W, H, v.center, v.refLat, v.zoom);
+  };
+  const syncBar = () => {
+    const s = live.current.sim as Sim | null,
+      t = tRef.current;
+    if (seekRef.current) {
+      seekRef.current.max = String(Math.ceil(s?.T || 0));
+      seekRef.current.value = String(Math.round(t));
+    }
+    if (clockRef.current) clockRef.current.textContent = `T+${fmtT(t)} / ${fmtT(s?.T || 0)}`;
+    let fly = 0;
+    for (const tr of s?.tracks || []) if (tr.n && t >= tr.t0 && t <= E.onRouteEnd(tr)) fly++;
+    if (flyRef.current) flyRef.current.textContent = s ? `${fly} flying` : "";
+  };
+  const seek = (t: number) => {
+    tRef.current = Math.max(0, Math.min(live.current.sim?.T || 0, t));
+    dirty.current = true;
+  };
+
+  // Returns whether the view was actually framed (false while the scope has
+  // no size yet, or there is nothing to frame).
+  const fitView = useCallback((): boolean => {
+    const { W, H } = size.current;
+    if (!W || !H) return false;
+    let a = 90,
+      b = 180,
+      c = -90,
+      d = -180,
+      n = 0;
+    const add = (lat: number, lon: number) => {
+      if (!isFinite(lat) || !isFinite(lon)) return;
+      a = Math.min(a, lat);
+      c = Math.max(c, lat);
+      b = Math.min(b, lon);
+      d = Math.max(d, lon);
+      n++;
+    };
+    const s = live.current.sim as Sim | null;
+    if (s) {
+      s.tracks.forEach((tr) => {
+        for (let k = 0; k < tr.n; k += 20) add(tr.lat![k], tr.lon![k]);
+      });
+      s.scn.ils.forEach((l: any) => add(l.lat, l.lon));
+    }
+    if (!n) {
+      // no traffic yet: frame the unit's own fixes and labels
+      const la: number[] = [],
+        lo: number[] = [];
+      for (const f of live.current.feats as M.Feat[])
+        if (f.g.type === "MultiPoint")
+          for (const p of f.g.coordinates) {
+            lo.push(p[0]);
+            la.push(p[1]);
+          }
+      if (la.length > 8) {
+        la.sort((x, y) => x - y);
+        lo.sort((x, y) => x - y);
+        const q = (arr: number[], f: number) => arr[Math.floor((arr.length - 1) * f)];
+        add(q(la, 0.05), q(lo, 0.05));
+        add(q(la, 0.95), q(lo, 0.95));
+      }
+    }
+    if (!n) return false;
+    const v = viewRef.current;
+    v.center = [(a + c) / 2, (b + d) / 2];
+    v.refLat = v.center[0];
+    const wNM = Math.max((d - b) * 60 * Math.cos(v.refLat * D2R), 20),
+      hNM = Math.max((c - a) * 60, 20);
+    const need = Math.max(wNM / 0.85, (hNM / 0.85) * (W / H));
+    v.zoom = Math.max(3, Math.min(12, 9 - Math.log2(need / (40 * (W / 1600)))));
+    dirty.current = true;
+    return true;
+  }, []);
+
+  // Frame the scenario when it (or the tray) first shows.
+  // Once per scenario: a recompute of the same one keeps the user's view. A
+  // framing that could not happen yet (the scope has no size) is not counted
+  // as done — resize() tries again.
+  const fittedFor = useRef("");
+  const scnIdRef = useRef(scnId);
+  scnIdRef.current = scnId;
+  useEffect(() => {
+    if (!open || !sim || fittedFor.current === scnId) return;
+    const id = requestAnimationFrame(() => {
+      if (fitView()) fittedFor.current = scnId;
+    });
+    return () => cancelAnimationFrame(id);
+  }, [open, sim, scnId, fitView]);
+
+  // ---------- drawing (drawIls / drawRoute / drawTraffic / drawTimeline) ----------
+  const draw = () => {
+    const cv = cvRef.current;
+    if (!cv) return;
+    if ((window.devicePixelRatio || 1) !== size.current.dpr) resize();
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
+    const { dpr } = size.current;
+    const L = live.current,
+      s = L.sim as Sim | null,
+      v = curView(),
+      t = tRef.current;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    M.drawMap(
+      ctx,
+      v,
+      L.feats,
+      { runways: L.rw, owned: L.rules.sectors, others: new Set() },
+      viewRef.current.zoom,
+    );
+    hits.current = [];
+    if (s) {
+      // ILS lines
+      ctx.strokeStyle = "rgba(236,231,43,.75)";
+      ctx.fillStyle = "rgba(236,231,43,.9)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([6, 4]);
+      ctx.font = "11px Arial, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      for (const l of s.scn.ils) {
+        if (!isFinite(l.lat) || !isFinite(l.course)) continue;
+        const far = E.destPoint(l.lat, l.lon, (l.course + 180) % 360, 12);
+        ctx.beginPath();
+        ctx.moveTo(v.px(l.lon), v.py(l.lat));
+        ctx.lineTo(v.px(far[1]), v.py(far[0]));
+        ctx.stroke();
+        const lab = E.destPoint(l.lat, l.lon, (l.course + 180) % 360, 13);
+        ctx.fillText("ILS " + l.name, v.px(lab[1]), v.py(lab[0]));
+      }
+      ctx.setLineDash([]);
+      // the selected aircraft's route
+      const si = L.sel;
+      if (si >= 0 && s.routes[si] && isFinite(s.scn.aircraft[si].lat)) {
+        const a = s.scn.aircraft[si],
+          r = s.routes[si];
+        ctx.strokeStyle = "rgba(160,216,180,.9)";
+        ctx.fillStyle = "rgb(160,216,180)";
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(v.px(a.lon), v.py(a.lat));
+        for (const p of r.pts) ctx.lineTo(v.px(p.lon), v.py(p.lat));
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font = "11px Arial, sans-serif";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.beginPath();
+        ctx.arc(v.px(a.lon), v.py(a.lat), 3, 0, 6.2832);
+        ctx.stroke();
+        for (const p of r.pts) {
+          const x = v.px(p.lon),
+            y = v.py(p.lat);
+          ctx.fillRect(x - 2, y - 2, 4, 4);
+          ctx.fillText(p.name + (p.alt != null ? "/" + p.alt : ""), x + 6, y + 9);
+        }
+      }
+      // traffic
+      const { W, H } = size.current;
+      ctx.font = "12px ui-monospace, Menlo, Consolas, monospace";
+      ctx.textBaseline = "top";
+      ctx.textAlign = "left";
+      s.tracks.forEach((tr, i) => {
+        const p = tr.n ? E.sample(tr, t) : null;
+        if (!p) return;
+        const x = v.px(p.lon),
+          y = v.py(p.lat);
+        if (x < -80 || x > W + 80 || y < -80 || y > H + 80) return;
+        const a = s.scn.aircraft[i],
+          isSel = i === si,
+          col = isSel ? COL.sel : p.offRoute ? COL.off : COL[s.kinds[i]] || COL.ovf;
+        ctx.fillStyle = col;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = isSel ? 1.5 : 1;
+        for (let k = 1; k <= 5; k++) {
+          const q = E.sample(tr, t - k * 10);
+          if (!q) break;
+          ctx.globalAlpha = 0.75 - k * 0.11;
+          ctx.fillRect(v.px(q.lon) - 1, v.py(q.lat) - 1, 2, 2);
+        }
+        ctx.globalAlpha = 1;
+        const lead = E.destPoint(p.lat, p.lon, p.hdg, p.gs / 60);
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(v.px(lead[1]), v.py(lead[0]));
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(x, y - 5);
+        ctx.lineTo(x + 5, y + 4);
+        ctx.lineTo(x - 5, y + 4);
+        ctx.closePath();
+        ctx.stroke();
+        const r = s.routes[i],
+          next = r && p.wp < r.pts.length ? r.pts[p.wp].name : "";
+        const trend = p.vs > 200 ? "↑" : p.vs < -200 ? "↓" : " ";
+        const lines = [
+          a.callsign,
+          `${altStr(p.alt)}${trend} ${String(Math.round(p.gs / 10)).padStart(2, "0")}`,
+          `${next} ${a.type}`.trim(),
+        ];
+        const tx = x + 14,
+          ty = y - 30;
+        ctx.globalAlpha = 0.6;
+        ctx.beginPath();
+        ctx.moveTo(x + 4, y - 4);
+        ctx.lineTo(tx - 2, ty + 28);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+        if (isSel) {
+          ctx.fillStyle = "rgba(20,24,26,.75)";
+          ctx.fillRect(tx - 3, ty - 2, 96, 44);
+          ctx.fillStyle = col;
+        }
+        lines.forEach((ln, k) => ctx.fillText(ln, tx, ty + k * 13));
+        hits.current.push({ i, x, y });
+      });
+    }
+    drawTimeline();
+    syncBar();
+  };
+  const drawTimeline = () => {
+    const tl = tlRef.current;
+    if (!tl) return;
+    const tctx = tl.getContext("2d");
+    if (!tctx) return;
+    const { dpr } = size.current;
+    const w = tl.clientWidth,
+      h = tl.clientHeight;
+    if (tl.width !== Math.round(w * dpr)) {
+      tl.width = Math.round(w * dpr);
+      tl.height = Math.round(h * dpr);
+    }
+    const L = live.current,
+      s = L.sim as Sim | null;
+    tctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    tctx.clearRect(0, 0, w, h);
+    tctx.fillStyle = "#1f2326";
+    tctx.fillRect(0, 0, w, h);
+    if (!s || !s.T) return;
+    const X = (t: number) => (t / s.T) * w,
+      max = Math.max(1, ...L.load);
+    tctx.fillStyle = "rgba(124,174,206,.45)";
+    tctx.beginPath();
+    tctx.moveTo(0, h);
+    L.load.forEach((n: number, k: number) => {
+      const y = h - 2 - (n / max) * (h - 12);
+      tctx.lineTo(X(k * 60), y);
+      tctx.lineTo(X(Math.min(s.T, (k + 1) * 60)), y);
+    });
+    tctx.lineTo(w, h);
+    tctx.closePath();
+    tctx.fill();
+    tctx.fillStyle = "#d0d6d8";
+    for (const tr of s.tracks) if (tr.n) tctx.fillRect(X(tr.t0), h - 4, 1, 4);
+    tctx.fillStyle = "#dc3c28";
+    for (const c of L.conflicts) tctx.fillRect(X(c.t1), 0, Math.max(2, X(c.t2) - X(c.t1)), 4);
+    tctx.fillStyle = "#8a9296";
+    tctx.font = "10px Arial, sans-serif";
+    tctx.textBaseline = "top";
+    tctx.textAlign = "left";
+    tctx.fillText(`peak ${max}`, 4, 6);
+    tctx.fillStyle = "#fff";
+    tctx.fillRect(X(tRef.current) - 0.5, 0, 1, h);
+  };
+  const drawRef = useRef(draw);
+  drawRef.current = draw;
+
+  // Size the scope to its box, honouring devicePixelRatio — also when only
+  // that changes (the window moved to another display): draw() checks it.
+  const resize = () => {
+    const box = boxRef.current,
+      cv = cvRef.current;
+    if (!box || !cv) return;
+    const dpr = window.devicePixelRatio || 1,
+      W = box.clientWidth,
+      H = box.clientHeight;
+    size.current = { W, H, dpr };
+    cv.width = Math.round(W * dpr);
+    cv.height = Math.round(H * dpr);
+    dirty.current = true;
+    const L = live.current;
+    if (L.open && L.sim && fittedFor.current !== scnIdRef.current && fitView())
+      fittedFor.current = scnIdRef.current;
+  };
+  const resizeRef = useRef(resize);
+  resizeRef.current = resize;
+  useEffect(() => {
+    const box = boxRef.current,
+      cv = cvRef.current;
+    if (!box || !cv) return;
+    const ro = new ResizeObserver(() => resizeRef.current());
+    ro.observe(box);
+    if (tlRef.current) ro.observe(tlRef.current);
+    return () => ro.disconnect();
+  }, []);
+
+  // Animate only while open: advance by min(0.25 s, frame time) × speed.
+  useEffect(() => {
+    if (!open) return;
+    let raf = 0,
+      last = performance.now();
+    const frame = (ts: number) => {
+      const L = live.current;
+      if (L.playing && L.sim) {
+        tRef.current = Math.min(
+          L.sim.T,
+          tRef.current + Math.min(0.25, (ts - last) / 1000) * L.speed,
+        );
+        if (tRef.current >= L.sim.T) setPlaying(false);
+        dirty.current = true;
+      }
+      last = ts;
+      if (dirty.current) {
+        dirty.current = false;
+        drawRef.current();
+      }
+      raf = requestAnimationFrame(frame);
+    };
+    raf = requestAnimationFrame(frame);
+    return () => cancelAnimationFrame(raf);
+  }, [open]);
+
+  // ---------- scope interaction: drag pans, wheel zooms, click selects ----------
+  const drag = useRef<any>(null);
+  const onPointerDown = (e: any) => {
+    drag.current = {
+      x: e.clientX,
+      y: e.clientY,
+      c: viewRef.current.center.slice(),
+      moved: false,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+  const onPointerMove = (e: any) => {
+    const d = drag.current;
+    if (!d) return;
+    if (Math.abs(e.clientX - d.x) + Math.abs(e.clientY - d.y) > 4) d.moved = true;
+    if (!d.moved) return;
+    const v = curView();
+    viewRef.current.center = [
+      M.invMercY(M.mercY(d.c[0]) + (e.clientY - d.y) / v.k),
+      d.c[1] - (e.clientX - d.x) / v.k / D2R,
+    ];
+    dirty.current = true;
+  };
+  const onPointerUp = (e: any) => {
+    const d = drag.current;
+    drag.current = null;
+    if (!d || d.moved) return;
+    const r = e.currentTarget.getBoundingClientRect(),
+      x = e.clientX - r.left,
+      y = e.clientY - r.top;
+    let best = -1,
+      bd = 18 * 18;
+    for (const h of hits.current) {
+      const dd = (h.x - x) ** 2 + (h.y - y) ** 2;
+      if (dd < bd) {
+        bd = dd;
+        best = h.i;
+      }
+    }
+    setSel(best);
+  };
+  useEffect(() => {
+    const cv = cvRef.current;
+    if (!cv) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const r = cv.getBoundingClientRect(),
+        { W, H } = size.current,
+        v = curView(),
+        mx = e.clientX - r.left - W / 2,
+        my = e.clientY - r.top - H / 2,
+        lon = (v.x0 + mx / v.k) / D2R,
+        lat = M.invMercY(v.y0 - my / v.k);
+      const vr = viewRef.current;
+      vr.zoom = Math.min(13, Math.max(3, vr.zoom - e.deltaY * 0.0015));
+      const v2 = curView();
+      vr.center = [M.invMercY(M.mercY(lat) + my / v2.k), lon - mx / v2.k / D2R];
+      dirty.current = true;
+    };
+    cv.addEventListener("wheel", onWheel, { passive: false });
+    return () => cv.removeEventListener("wheel", onWheel);
+  }, []);
+  const tlDrag = useRef(false);
+  const tlSeek = (e: any) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    seek(((e.clientX - r.left) / r.width) * (live.current.sim?.T || 0));
+  };
+
+  const togglePlay = () => {
+    const s = live.current.sim;
+    if (!s) return;
+    if (!live.current.playing && tRef.current >= s.T) tRef.current = 0;
+    setPlaying((p) => !p);
+  };
+  const pick = (i: number, jump: boolean) => {
+    setSel(i);
+    const tr = sim?.tracks[i];
+    if (jump && tr && tr.n && (tRef.current < tr.t0 || tRef.current > tr.t0 + tr.n * tr.dt))
+      seek(tr.t0 + 2);
+  };
+
+  // Keys, only while open and not typing: Space plays, ←/→ 30 s (5 min with
+  // Shift), 1–5 set the speed. Ctrl/Cmd shortcuts and Escape stay the deck's.
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tg = e.target as HTMLElement;
+      // The tray's own time slider keeps the keys (its native 1 s arrow
+      // step is replaced by the tray's 30 s / 5 min).
+      if (tg?.closest?.("input,select,textarea") && tg !== seekRef.current) return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        togglePlay();
+      } else if (e.code === "ArrowRight") {
+        e.preventDefault();
+        seek(tRef.current + (e.shiftKey ? 300 : 30));
+      } else if (e.code === "ArrowLeft") {
+        e.preventDefault();
+        seek(tRef.current - (e.shiftKey ? 300 : 30));
+      } else if (/^Digit[1-5]$/.test(e.code)) setSpeed(SPEEDS[+e.code.slice(5) - 1]);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ---------- panels ----------
+  const order: Record<string, number> = { error: 0, warn: 1, info: 2 };
+  const issues = (sim?.issues || []).slice().sort((x, y) => order[x.level] - order[y.level]);
+  const nErr = issues.filter((i) => i.level === "error").length,
+    nWarn = issues.filter((i) => i.level === "warn").length,
+    nInfo = issues.length - nErr - nWarn;
+  const a = sim && sel >= 0 ? sim.scn.aircraft[sel] : null,
+    r = sim && sel >= 0 ? sim.routes[sel] : null;
+  // Unresolved points of the selected route: real faults, and the route's
+  // tail beyond the sector file (see sim/checks.ts).
+  const selSplit = (sim && sel >= 0 && sim.splits[sel]) || { head: [], tail: [] };
+  const kv = (k: string, v: any) => (
+    <div className="flex gap-2">
+      <span className="w-[86px] flex-none text-tx7">{k}</span>
+      <span className="text-tx2 min-w-0 break-words">{v}</span>
+    </div>
+  );
+
+  return (
+    <Tray
+      open={open}
+      title="PREVIEW"
+      onDone={close}
+      headExtra={
+        <span className="flex items-center gap-2 ml-1.5 min-w-0">
+          <select
+            value={picked}
+            onChange={(e) =>
+              setUnitPick(e.target.value ? { id: scnId, label: e.target.value } : null)
+            }
+            disabled={!maps.units.length}
+            className={`${INPUT} w-[170px] min-w-0 shrink`}
+            title="CoFrance map unit — taken from the scenario; choose another to override"
+          >
+            <option value="">
+              {maps.units.length ? `auto · ${autoPick?.label || ""}` : "no maps"}
+            </option>
+            {maps.units.map((u) => (
+              <option key={u.label} value={u.label}>
+                {u.label}
+              </option>
+            ))}
+          </select>
+          <span className="relative min-w-0 flex">
+            <button
+              onClick={() => rwIcaos.length && setRwOpen((o) => !o)}
+              disabled={!rwIcaos.length}
+              className="font-mono text-[10.5px] text-tx5 hover:text-tx2 truncate min-w-0 max-w-[300px] text-left"
+              title="Runways in use, from the scenario's ILS lines — click to change"
+              data-preview-rwy
+            >
+              {rwSummary}
+            </button>
+            {rwOpen && (
+              <div className="absolute left-0 top-full mt-1.5 z-10 bg-panel border border-bd3 rounded-lg p-2.5 flex flex-col gap-1.5 shadow-[0_12px_30px_rgb(0_0_0/0.4)]">
+                {rwIcaos.map((icao) =>
+                  (["arr", "dep"] as const).map((role) => {
+                    const list = [...rules.rw[icao][role]].sort();
+                    if (!list.length) return null;
+                    return (
+                      <div key={icao + role} className="flex items-center gap-1.5">
+                        <span className={`${HEAD} w-[78px]`}>
+                          {icao} {role === "arr" ? "LANDING" : "DEPARTING"}
+                        </span>
+                        {list.map((rn) => (
+                          <Latch
+                            key={rn}
+                            on={(rw[icao]?.[role] || []).includes(rn)}
+                            onClick={() => toggleRw(icao, role, rn)}
+                          >
+                            {rn}
+                          </Latch>
+                        ))}
+                      </div>
+                    );
+                  }),
+                )}
+              </div>
+            )}
+          </span>
+          <DeckKey
+            size="sm"
+            className="flex-none"
+            onClick={fitView}
+            title="Frame the whole scenario"
+          >
+            FIT
+          </DeckKey>
+        </span>
+      }
+    >
+      <div className="h-full flex flex-col min-h-0" data-preview>
+        <div className="flex-1 min-h-0 flex">
+          {/* scope */}
+          <div ref={boxRef} className="relative flex-1 min-w-0" style={{ background: M.SCOPE_BG }}>
+            <canvas
+              ref={cvRef}
+              className="absolute inset-0 w-full h-full cursor-crosshair"
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={() => (drag.current = null)}
+              data-preview-scope
+            />
+            {maps.status !== "ready" && (
+              <div className="absolute left-3 top-2.5 font-mono text-[10.5px] text-[#c9cfd2] pointer-events-none">
+                {maps.status === "offline"
+                  ? "CoFrance maps unreachable — traffic only"
+                  : "Loading CoFrance maps…"}
+              </div>
+            )}
+          </div>
+          {/* right column */}
+          <div className="w-[280px] max-w-[48%] flex-none border-l border-bd1 bg-panel overflow-y-auto text-[11px] font-mono">
+            {sim?.noNav && (
+              <div className="px-3 py-2 border-b border-bd1 text-am-fg" data-preview-nonav>
+                ! Load navdata in SETUP to resolve routes
+              </div>
+            )}
+            <section className="px-3 pt-2.5 pb-2 border-b border-bd1" data-preview-checks>
+              <div className="flex items-center gap-2 mb-1.5">
+                <span className={HEAD}>CHECKS</span>
+                <span className="text-tx7 text-[10px]">
+                  {nErr} error{nErr === 1 ? "" : "s"} · {nWarn} warning{nWarn === 1 ? "" : "s"}
+                </span>
+                <span className="flex-1" />
+                {nInfo > 0 && (
+                  <Latch on={showNotes} onClick={() => setShowNotes((x) => !x)}>
+                    NOTES {nInfo}
+                  </Latch>
+                )}
+              </div>
+              <div className="flex flex-col gap-0.5">
+                {issues
+                  .filter((i) => i.level !== "info" || showNotes)
+                  .map((i, k) => (
+                    <button
+                      key={k}
+                      onClick={() => i.idx >= 0 && pick(i.idx, true)}
+                      className="text-left px-1.5 py-1 rounded hover:bg-inset leading-snug"
+                      data-level={i.level}
+                    >
+                      <span className={i.level === "info" ? "text-tx7" : "text-am-fg"}>
+                        {i.level === "error" ? "×" : i.level === "warn" ? "!" : "·"}
+                      </span>{" "}
+                      <b className="text-tx2">{i.cs || "File"}</b>{" "}
+                      <span className="text-tx5">{i.msg}</span>
+                    </button>
+                  ))}
+                {sim && !issues.some((i) => i.level !== "info" || showNotes) && (
+                  <div className="text-tx7 px-1.5 py-1">
+                    {nInfo > 0
+                      ? `No errors or warnings. ${nInfo} note${nInfo === 1 ? "" : "s"} behind NOTES.`
+                      : "Nothing found."}
+                  </div>
+                )}
+              </div>
+            </section>
+            <section className="px-3 pt-2.5 pb-2 border-b border-bd1" data-preview-sep>
+              <div className="flex items-center gap-1.5 mb-1.5">
+                <span className={HEAD}>SEPARATION</span>
+                <span className="text-tx7 text-[10px]">{conflicts.length} lost</span>
+                <span className="flex-1" />
+                <Latch on={sep === 3} onClick={() => setSep(3)} title="3 NM or 1000 ft">
+                  3 NM
+                </Latch>
+                <Latch on={sep === 5} onClick={() => setSep(5)} title="5 NM or 1000 ft">
+                  5 NM
+                </Latch>
+              </div>
+              <div className="flex flex-col gap-0.5">
+                {sim &&
+                  conflicts.slice(0, 200).map((c: any, k: number) => (
+                    <button
+                      key={k}
+                      onClick={() => {
+                        seek(c.tMin);
+                        setSel(c.a);
+                      }}
+                      className="text-left px-1.5 py-1 rounded hover:bg-inset flex gap-2"
+                    >
+                      <b className="text-tx2 truncate">
+                        {sim.scn.aircraft[c.a].callsign} / {sim.scn.aircraft[c.b].callsign}
+                      </b>
+                      <span className="text-am-fg whitespace-nowrap">
+                        {c.minD.toFixed(1)} NM {Math.round(c.dAlt)} ft
+                      </span>
+                      <span className="flex-1" />
+                      <span className="text-tx7">T+{fmtT(c.t1)}</span>
+                    </button>
+                  ))}
+                {sim && !conflicts.length && (
+                  <div className="text-tx7 px-1.5 py-1">None on the routes as written.</div>
+                )}
+              </div>
+            </section>
+            <section className="px-3 pt-2.5 pb-3 flex flex-col gap-1" data-preview-selected>
+              <span className={`${HEAD} mb-0.5`}>SELECTED</span>
+              {!a || !r ? (
+                <div className="text-tx7">Click an aircraft on the scope or in a list.</div>
+              ) : (
+                <>
+                  <div className="text-tx1 font-semibold">
+                    {a.callsign} {a.type} {a.origin || "?"} → {a.dest || "?"}
+                  </div>
+                  {kv(
+                    "Starts",
+                    `T+${fmtT(a.start * 60)} at ${Math.round(a.alt)} ft, heading ${
+                      isFinite(a.hdg) ? Math.round(a.hdg) + "°" : "not set"
+                    }`,
+                  )}
+                  {kv(
+                    "Flies",
+                    r.pts.map((p: any) => p.name + (p.alt != null ? "/" + p.alt : "")).join(" ") ||
+                      "straight ahead",
+                  )}
+                  {a.routeFromFp && kv("Route source", "flight plan route (no $ROUTE given)")}
+                  {a.reqAlt && kv("REQALT", `${a.reqAlt.fix} at ${a.reqAlt.alt} ft`)}
+                  {selSplit.head.length > 0 &&
+                    kv(
+                      "Not resolved",
+                      <span className="text-am-fg">
+                        {selSplit.head.map((u: any) => u.name).join(" ")}
+                      </span>,
+                    )}
+                  {selSplit.tail.length > 0 &&
+                    kv(
+                      r.pts.length ? "Beyond the file" : "Not resolved",
+                      <span className={r.pts.length ? "" : "text-am-fg"}>
+                        {selSplit.tail.map((u: any) => u.name).join(" ")}
+                      </span>,
+                    )}
+                  {r.skipped.length > 0 &&
+                    kv("Skipped", r.skipped.map((u: any) => u.name).join(" "))}
+                  {kv("Pseudo-pilot", a.pseudo || "none")}
+                </>
+              )}
+            </section>
+          </div>
+        </div>
+        {/* bottom strip */}
+        <div className="flex-none flex flex-wrap items-center gap-x-2.5 gap-y-1.5 px-4 py-2 border-t border-bd1 bg-inset">
+          <DeckKey size="sm" onClick={togglePlay} title="Play / pause (Space)">
+            {playing ? "PAUSE" : "PLAY"}
+          </DeckKey>
+          <span
+            ref={clockRef}
+            className="font-mono text-[11px] text-tx2 w-[118px] flex-none"
+            data-preview-clock
+          >
+            T+00:00 / 00:00
+          </span>
+          <div className="flex-1 min-w-[120px] flex flex-col gap-1">
+            <canvas
+              ref={tlRef}
+              className="w-full h-[26px] rounded cursor-pointer"
+              onPointerDown={(e) => {
+                tlDrag.current = true;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                tlSeek(e);
+              }}
+              onPointerMove={(e) => tlDrag.current && tlSeek(e)}
+              onPointerUp={() => (tlDrag.current = false)}
+              data-preview-timeline
+            />
+            <input
+              ref={seekRef}
+              type="range"
+              min={0}
+              defaultValue={0}
+              onInput={(e: any) => seek(+e.target.value)}
+              className="w-full accent-cy-fg"
+              aria-label="Scenario time"
+              data-preview-seek
+            />
+          </div>
+          <span className="flex items-center gap-1 flex-none">
+            {SPEEDS.map((x, k) => (
+              <Latch
+                key={x}
+                on={speed === x}
+                onClick={() => setSpeed(x)}
+                title={`×${x} (key ${k + 1})`}
+              >
+                ×{x}
+              </Latch>
+            ))}
+          </span>
+          <span
+            ref={flyRef}
+            className="font-mono text-[10.5px] text-tx6 w-[64px] text-right flex-none"
+          />
+        </div>
+      </div>
+    </Tray>
+  );
+}

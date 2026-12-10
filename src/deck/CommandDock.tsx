@@ -150,6 +150,14 @@ export function CommandDock({
       <Divider />
 
       <Cluster label="3 · SHIP" className="ml-auto">
+        <DeckKey
+          size="lever"
+          disabled={acCount === 0}
+          onClick={() => onOpenTray("preview")}
+          title="Replay the scenario on the radar background before shipping"
+        >
+          PREVIEW
+        </DeckKey>
         <button
           ref={plateRef}
           onClick={() => (popOpen ? setPopOpen(false) : openPlate(false))}
