@@ -6,6 +6,8 @@ import { emptyNav, addFix, parseScenario, resolveRoute, lint } from "../src/sim/
 import { checks, splitUnresolved } from "../src/sim/checks";
 import { autoUnit, buildUnits } from "../src/sim/cofrance";
 import { deriveExportSettings, seedFromName } from "../src/core/exportSettings";
+import { generateSweatbox } from "../src/core/generateSweatbox";
+import { emptyAc } from "../src/core/model";
 
 // ALPHA, BRAVO and CHARL are in the "sector file"; everything else is not.
 const nav = () => {
@@ -19,7 +21,7 @@ const nav = () => {
 const block = (cs: string, route: string, o: any = {}) =>
   [
     "PSEUDOPILOT:ALL",
-    `@N:${cs}:1000:1:${o.pos || "45.0000000:-0.7000000"}:35000:0:1036:0`,
+    `@N:${cs}:1000:1:${o.pos || "45.0000000:-0.7000000"}:35000:0:${o.hdg || 1036}:0`,
     `$FP${cs}:*A:I:A320:450:${o.from || "EGLL"}:0000:0000:35000:${o.to ?? "LIRF"}:00:00:0:0::/v/:${route}`,
     `$ROUTE:${route}`,
     "DELAY:3:7",
@@ -245,6 +247,101 @@ describe("checks — the tray's CHECKS rows", () => {
     expect(shown(rows)).toEqual([
       "warn: REQALT fix ZULU is not on the simulated route.",
       "info: 1 point after BRAVO is not in the sector file, on the way to LIRF: YYYYA.",
+    ]);
+  });
+});
+
+describe("checks — rows about the deck's own output are left out", () => {
+  // A ring of fixes 60 NM around a centre fix, and one beyond it for a bend.
+  const wpts: any[] = [{ name: "CENTR", lat: 45, lon: 2 }];
+  for (let k = 0; k < 24; k++) {
+    const b = (k * 15 * Math.PI) / 180;
+    wpts.push({
+      name: `RIM${String(k).padStart(2, "0")}`,
+      lat: 45 + Math.cos(b),
+      lon: 2 + Math.sin(b) / Math.cos((45 * Math.PI) / 180),
+    });
+  }
+  const deckNav = () => {
+    const n = emptyNav();
+    for (const w of wpts) addFix(n, w.name, w.lat, w.lon, "fix");
+    return n;
+  };
+  // What the deck exports for aircraft placed by a spawn fix and a pre-entry offset.
+  const exported = (acs: any[]) => {
+    const text = generateSweatbox(
+      {
+        airportAlt: 0,
+        ils: [],
+        holdings: [],
+        controllers: [{ callsign: "LFBB_CTR", freq: "125.100" }],
+        aircraft: acs.map((o, i) => ({
+          ...emptyAc(),
+          callsign: `DCK${i}`,
+          type: "A320",
+          origin: "EGLL",
+          dest: "LEMD",
+          spawnMode: "waypoint",
+          ...o,
+        })),
+      },
+      wpts,
+      { initPseudoPilot: "LFBB_CTR" },
+    );
+    return run(parseScenario(text), deckNav());
+  };
+  const about = (rows: any[], re: RegExp) => rows.filter((r: any) => re.test(r.msg));
+
+  it("an aircraft at the deck's 1 NM minimum is not an error", () => {
+    // Inbound from every rim fix to the centre, 1 NM before the rim fix: the
+    // default offset of a manual aircraft and the floor of a rule.
+    const { rows, raw } = exported(
+      wpts.slice(1).map((w) => ({
+        lat: w.lat,
+        lon: w.lon,
+        spawnWaypoint: w.name,
+        preEntryNm: 1,
+        simRoute: `${w.name} CENTR`,
+        fpRoute: `${w.name} CENTR`,
+      })),
+    );
+    // The engine flags those that read back a hair under 1 NM, printing "1.0 NM".
+    expect(about(raw, /^Spawns /).length).toBeGreaterThan(0);
+    expect(about(raw, /^Spawns /).every((r: any) => /^Spawns 1\.0 NM from /.test(r.msg))).toBe(
+      true,
+    );
+    expect(about(rows, /^Spawns /)).toEqual([]);
+    expect(rows.filter((r: any) => r.level === "error")).toEqual([]);
+  });
+
+  it("an aircraft really closer than that still is", () => {
+    const { rows } = rowsFor("ALPHA BRAVO", nav(), { pos: "45.0000000:-0.0100000", to: "LIRF" });
+    expect(shown(about(rows, /^Spawns /))).toEqual([
+      "error: Spawns 0.4 NM from ALPHA. Keep at least 1 NM or EuroScope may turn it north.",
+    ]);
+  });
+
+  it("a spawn the deck aims at the fix after its spawn fix is not a heading warning", () => {
+    // 10 NM before RIM00 on the way in from RIM06 (a 90° bend at RIM00 towards CENTR).
+    const { rows, raw } = exported([
+      {
+        lat: wpts[1].lat,
+        lon: wpts[1].lon,
+        spawnWaypoint: "RIM00",
+        preEntryNm: 10,
+        simRoute: "RIM00 CENTR",
+        fpRoute: "RIM06 RIM00 CENTR",
+      },
+    ]);
+    expect(about(raw, /^Spawn heading /)).toHaveLength(1);
+    expect(about(rows, /^Spawn heading /)).toEqual([]);
+  });
+
+  it("a heading that points nowhere on the route still is", () => {
+    // Heading 180° (field 9 = 2072) with the whole route due east.
+    const { rows } = rowsFor("ALPHA BRAVO", nav(), { hdg: 2072 });
+    expect(shown(about(rows, /^Spawn heading /))).toEqual([
+      "warn: Spawn heading 180° but ALPHA bears 90° (90° off).",
     ]);
   });
 });
