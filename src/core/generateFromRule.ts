@@ -160,7 +160,7 @@ function joinStar(simRoute: string, dest: string, rwy: string, stars: any[]) {
 // Identity of a pool entry for claim-once generation. Pool entries minted by
 // the app carry an id; synthetic ones (tests, hand-built pools) fall back to
 // the flight's identity.
-const claimKey = (p: any) =>
+export const claimKey = (p: any) =>
   String(p?.id || [p?.callsign, p?.origin, p?.dest].join("|")).toUpperCase();
 
 const OCTANTS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];

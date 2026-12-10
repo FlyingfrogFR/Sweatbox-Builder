@@ -8,6 +8,49 @@ The app checks this repository for new versions on launch and shows you the
 notes for the release it is offering, so what you read here is what you read
 in the update prompt.
 
+## 7.13.0 — 2026-12-10
+
+- **The pool now checks its flight plans' routes.** Every entry in FPLN POOL
+  carries a small chip at the start of its route: **✓** the route reads
+  correctly against your sector files, **!** something looks off, **×** the
+  route has an error, **VFR** a VFR plan (not checked). Hover the route to
+  see why. It catches what makes a route wrong for your trainees:
+  - a fix your navdata does not know where the route is inside your own
+    FIRs — a typo or an old name. Points over a neighbour's airspace are
+    never flagged; your sector file cannot judge them, and the hover text
+    counts them as outside your navdata;
+  - broken syntax: DCT DCT, an airway followed or preceded by DCT, a
+    runway or the airport written into the route, a bad speed/level change
+    (`OKIPA/N450`), "SID"/"STAR" placeholders, words that are not route
+    items;
+  - a cruise level that is missing, was assumed by the import (VATSIM had
+    none), or does not end in 0 above FL195, and a route whose speed/level
+    group says another level;
+  - a STAR your ESE knows under another number, and a route that doubles
+    back on itself.
+
+  It is an IFPS-style check against your own files, **not** a Eurocontrol
+  validation — that service is only open to airlines and air navigation
+  providers.
+
+- **PROBLEMS** (next to the pool filters) shows only the flights with a **!**
+  or a **×**. Open one (pencil or double-click) to see every finding under
+  its route; they update as you type, and never stop you saving.
+- **COPY FPL** in the open row copies the flight as an ICAO flight plan. Paste
+  it into Eurocontrol's public NOP portal (Flight Planning → IFPUV, no login)
+  for the real IFPS verdict. Equipment and PBN are placeholders, because the
+  pool does not keep them.
+- **Flights with a route error are no longer used without asking.** ADD TO
+  BOARD and RUN RULES now stop and ask when a flight with a **×** would be
+  used: **SKIP** leaves them out (RUN RULES draws other flights in their place
+  where the pool allows), **USE ANYWAY** keeps them — an invalid plan can be
+  the exercise — and **CANCEL** does nothing. Warnings (**!**) never ask.
+  With no flagged flight, or with USE ANYWAY, the rules generate exactly
+  what they did before.
+- For the most reliable check, load an ESE parsed by 7.12 or later; with an
+  older one, unknown fixes show as **!** instead of **×**. Flights fetched
+  before this version show no "level assumed" warning until fetched again.
+
 ## 7.12.0 — 2026-11-14
 
 - **Traffic departing close to the FIR now arrives climbing.** An

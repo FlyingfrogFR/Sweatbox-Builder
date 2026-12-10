@@ -27,13 +27,15 @@ import {
 import { setStars } from "../core/stars";
 import { setRampConfig } from "../core/ramp";
 import { generateSweatbox } from "../core/generateSweatbox";
-import { generateFromRule } from "../core/generateFromRule";
+import { generateFromRule, claimKey } from "../core/generateFromRule";
 import { buildExportName, saveTextFile } from "../io/fileSave";
 import { sortByStart } from "../state/aircraft";
 import * as slots from "../state/slots";
 import { deriveExportSettings, initPseudoPilotFor, nameIsReady } from "../core/exportSettings";
 import { UpdateDialog } from "./UpdateDialog";
 import { StorageDialog, type StorageReason } from "./StorageDialog";
+import { RouteCheckDialog, type RouteAsk } from "./RouteCheckDialog";
+import { buildRouteCheckCtx, checkPoolEntry } from "../core/routeCheck";
 import { checkForUpdate, installUpdate, skipVersion, type UpdateInfo } from "../net/updater";
 import type { ExportSettings } from "../core/exportSettings";
 
@@ -113,6 +115,22 @@ export default function DeckApp() {
   // (a functional setState can't hand its result back to the caller).
   const poolRef = useRef<any[]>(pool);
   poolRef.current = pool;
+  // ROUTE PROBLEMS: the deck asks before flights with a route error are used.
+  const [routeAsk, setRouteAsk] = useState<RouteAsk | null>(null);
+  // The pool's route check reads the loaded navdata; the context (and its
+  // per-entry cache) is rebuilt only when the navdata changes.
+  const routeCtx = useMemo(
+    () => buildRouteCheckCtx({ waypoints, airports, firBounds, stars }),
+    [waypoints, airports, firBounds, stars],
+  );
+  const routeErrors = (entries: any[]) =>
+    entries
+      .map((entry) => ({ entry, r: checkPoolEntry(entry, routeCtx) }))
+      .filter(({ r }) => r.status === "err")
+      .map(({ entry, r }) => ({
+        entry,
+        first: r.findings.find((f) => f.sev === "err")?.msg || "route problem",
+      }));
   const [vatsimCache, setVatsimCache] = useState<any>({
     pilots: [],
     icao: "",
@@ -462,7 +480,11 @@ export default function DeckApp() {
   };
 
   // ---------- RUN RULES (whole-scenario generalization of Apply all) ----------
-  const runRules = () => {
+  // `asked`: the ROUTE PROBLEMS question has been answered (or must not be
+  // put); `skip`: pool entries left out because their route has an error.
+  // With nothing flagged — or USE ANYWAY — the pool goes in whole, exactly as
+  // before, so the rules generate what they always did.
+  const runRules = (opts: { asked?: boolean; skip?: Set<string> } = {}) => {
     // Read through the ref: the workbench live-commits edits on blur, and a
     // RUN RULES click can land before React re-renders this closure — the ref
     // always holds the freshest scenario.
@@ -472,8 +494,7 @@ export default function DeckApp() {
       openTray("build", "rules");
       return;
     }
-    snapshot("before RUN RULES");
-    setTray(null);
+    const poolIn = opts.skip ? pool.filter((p: any) => !opts.skip!.has(p.id)) : pool;
     const ids = new Set(rules.map((r: any) => r.id));
     let ac = sc.aircraft.filter((a: any) => !a.ruleId || !ids.has(a.ruleId));
     const used = new Set<string>(ac.map((a: any) => a.callsign).filter(Boolean));
@@ -492,7 +513,7 @@ export default function DeckApp() {
         r,
         waypoints,
         used,
-        pool,
+        poolIn,
         copx,
         sc.boundaryFir,
         firBounds,
@@ -514,6 +535,23 @@ export default function DeckApp() {
       fresh.push(...gen);
       ac = [...ac, ...gen];
     }
+    // Flights the rules drew whose route has an error: ask before using them.
+    if (!opts.asked) {
+      const flagged = routeErrors(poolIn.filter((p: any) => claimed.has(claimKey(p))));
+      if (flagged.length) {
+        const skip = new Set(routeErrors(pool).map(({ entry }) => entry.id));
+        setRouteAsk({
+          kind: "rules",
+          flagged,
+          total: fresh.length,
+          onUse: () => runRules({ asked: true }),
+          onSkip: () => runRules({ asked: true, skip }),
+        });
+        return;
+      }
+    }
+    snapshot("before RUN RULES");
+    setTray(null);
     if (warnings.length) toast(warnings.join("<br>"), "warn");
     setScenario({ ...sc, aircraft: sortByStart(ac) });
     setFlashIds(new Set(fresh.map((a) => a.id)));
@@ -524,7 +562,11 @@ export default function DeckApp() {
       );
     else
       toast(
-        `${rules.length} rule${rules.length > 1 ? "s" : ""} → <b>${fresh.length} aircraft</b> regenerated`,
+        `${rules.length} rule${rules.length > 1 ? "s" : ""} → <b>${fresh.length} aircraft</b> regenerated${
+          opts.skip
+            ? ` · ${opts.skip.size} flight${opts.skip.size === 1 ? "" : "s"} with route problems skipped`
+            : ""
+        }`,
         "ok",
       );
     return fresh.length;
@@ -884,13 +926,35 @@ export default function DeckApp() {
             poolAirac={poolAirac}
             onSetPoolAirac={setPoolAirac}
             onImportPool={applyPoolBundle}
-            onAddToBoard={(entries: any[]) => {
-              const acs = entries.map((e) => poolToAc(e, false));
-              const list = sortByStart([...scenario.aircraft, ...acs]);
-              setScenario({ ...scenario, aircraft: list });
-              setFlashIds(new Set(acs.map((a) => a.id)));
-              setTray(null);
-              toast(`${acs.length} aircraft → board`, "ok");
+            routeCtx={routeCtx}
+            navAirac={navAirac}
+            onAddToBoard={(entries: any[], done?: () => void) => {
+              const add = (list: any[], skipped = 0) => {
+                const acs = list.map((e) => poolToAc(e, false));
+                setScenario((s: any) => ({
+                  ...s,
+                  aircraft: sortByStart([...s.aircraft, ...acs]),
+                }));
+                setFlashIds(new Set(acs.map((a) => a.id)));
+                setTray(null);
+                done?.();
+                toast(
+                  `${acs.length} aircraft → board${skipped ? ` · ${skipped} with route problems skipped` : ""}`,
+                  "ok",
+                );
+              };
+              const flagged = routeErrors(entries);
+              if (!flagged.length) return add(entries);
+              const bad = new Set(flagged.map((f) => f.entry));
+              const keep = entries.filter((e) => !bad.has(e));
+              setRouteAsk({
+                kind: "board",
+                flagged,
+                total: entries.length,
+                skipEmpty: !keep.length,
+                onUse: () => add(entries),
+                onSkip: () => add(keep, flagged.length),
+              });
             }}
           />
           <BuildTray
@@ -1037,6 +1101,7 @@ export default function DeckApp() {
           }}
         />
       )}
+      {routeAsk && <RouteCheckDialog ask={routeAsk} onClose={() => setRouteAsk(null)} />}
       <Toasts toasts={toasts} />
     </div>
   );

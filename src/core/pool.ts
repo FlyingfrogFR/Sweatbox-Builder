@@ -147,6 +147,9 @@ export function updatePoolEntry(pool: any[], id: string, value: any): any[] {
   if (Object.keys(errors).length) return pool;
   const out = pool.slice();
   out[i] = { ...pool[i], ...v };
+  // A level typed over one the importer had to assume is no longer assumed
+  // (7.13.0 route check). Only entries that carry the flag are touched.
+  if (pool[i].flDefaulted && v.cruiseFL !== pool[i].cruiseFL) out[i].flDefaulted = false;
   return out;
 }
 

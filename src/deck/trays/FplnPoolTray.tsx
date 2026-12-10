@@ -29,6 +29,7 @@ import {
   poolCallsigns,
   validatePoolEntry,
 } from "../../core/pool";
+import { checkPoolEntry, fplText, routeCheckTitle } from "../../core/routeCheck";
 
 type Section = "simbrief" | "vatsim" | "pool" | "share";
 
@@ -42,6 +43,17 @@ const SRC: Record<string, { label: string; cls: string }> = {
 };
 const srcOf = (s: string) =>
   SRC[s] || { label: (s || "?").toUpperCase(), cls: "text-tx5 bg-inset border-bd3" };
+
+// The route check's chip (7.13.0). Data chips, tinted (TONES rule 7): green is
+// "verified data", amber is caution. Errors and warnings share amber and part
+// by glyph — × vs ! — so the state reads with colour removed (rule 9).
+const CHECK_CHIP: Record<string, { label: (n: number) => string; cls: string }> = {
+  ok: { label: () => "✓", cls: "text-gn-fg bg-gn-bg border-gn-bd" },
+  warn: { label: (n) => `! ${n}`, cls: "text-am-fg bg-am-bg border-am-bd" },
+  err: { label: (n) => `× ${n}`, cls: "text-am-fg bg-am-bg border-am-bd" },
+  vfr: { label: () => "VFR", cls: "text-tx5 bg-inset border-bd3" },
+};
+const problemOf = (r: any) => r && (r.status === "err" || r.status === "warn");
 
 const INPUT =
   "h-8 bg-inset border border-bd3 rounded-md px-2.5 font-mono text-[12px] text-tx1 outline-none focus:border-cy-fg";
@@ -443,6 +455,8 @@ const PoolRow = memo(function PoolRow({
   routePreview,
   addedStr,
   nextCopy,
+  check,
+  checkTitle,
   pulse,
   onToggle,
   onEdit,
@@ -451,6 +465,8 @@ const PoolRow = memo(function PoolRow({
   zebra,
 }: any) {
   const s = srcOf(p.source);
+  const chip = check && CHECK_CHIP[check.status];
+  const nErr = check ? check.findings.filter((f: any) => f.sev === "err").length : 0;
   return (
     <tr
       data-rowid={p.id}
@@ -472,7 +488,24 @@ const PoolRow = memo(function PoolRow({
       <td className="px-3 py-1.5 text-tx5">{p.origin || "—"}</td>
       <td className="px-3 py-1.5 text-tx5">{p.dest || "—"}</td>
       <td className="px-3 py-1.5 text-tx5">{p.cruiseFL ? `FL${p.cruiseFL}` : "—"}</td>
-      <td className="px-3 py-1.5 text-tx6 max-w-[260px] truncate">{routePreview}</td>
+      {/* The route check's chip leads the route itself (7.13.0) — a column
+          of its own would push the row actions off a 1400px window. Hover
+          the route for every finding. */}
+      <td
+        className="px-3 py-1.5 text-tx6 max-w-[260px] truncate"
+        title={checkTitle}
+        data-check={check?.status}
+      >
+        {chip && (
+          <span
+            className={`text-[9px] font-bold px-1.5 py-0.5 rounded border mr-2 ${chip.cls}`}
+            data-check-chip
+          >
+            {chip.label(check.status === "err" ? nErr : check.findings.length)}
+          </span>
+        )}
+        {routePreview}
+      </td>
       <td className="px-3 py-1.5">
         <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${s.cls}`}>
           {s.label}
@@ -541,7 +574,7 @@ const draftOf = (p: any) => ({
   route: p.route || "",
 });
 
-function PoolEditRow({ p, pool, selected, onSave, onCancel, onDirty }: any) {
+function PoolEditRow({ p, pool, selected, onSave, onCancel, onDirty, routeCtx, toast }: any) {
   const [d, setD] = useState(() => draftOf(p));
   // The entry can change under an open row (footer STRIP DCT, an import).
   // Fields the user has not touched follow it, so SAVE never writes stale
@@ -560,6 +593,35 @@ function PoolEditRow({ p, pool, selected, onSave, onCancel, onDirty }: any) {
   }, [p]);
   const { value, errors } = useMemo(() => validatePoolEntry(d, pool, p.id), [d, pool, p.id]);
   const bad = Object.keys(errors).length > 0;
+  // The route check of the DRAFT, live as it is typed. Advisory only: it
+  // never enters `errors`, so it can never block SAVE. A level typed over an
+  // assumed FL350 is no longer an assumption.
+  const draftEntry = useMemo(
+    () => ({
+      ...p,
+      ...value,
+      flDefaulted: !!p.flDefaulted && value.cruiseFL === p.cruiseFL,
+    }),
+    [p, value],
+  );
+  const check = useMemo(
+    () => (routeCtx ? checkPoolEntry(draftEntry, routeCtx) : null),
+    [draftEntry, routeCtx],
+  );
+  const copyFpl = async () => {
+    const { text, notes } = fplText(draftEntry, routeCtx);
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(
+        `FPL copied — paste it into Eurocontrol's public NOP (Flight Planning → IFPUV) for the real IFPS verdict.${
+          notes.length ? `<br>${notes.map((n) => `! ${n}`).join("<br>")}` : ""
+        }`,
+        "ok",
+      );
+    } catch {
+      toast("Could not reach the clipboard", "err");
+    }
+  };
   // Dirty = differs from the entry as it stands; the body uses this to refuse
   // a second pencil that would silently throw the draft away.
   const dirty = useMemo(() => JSON.stringify(d) !== JSON.stringify(draftOf(p)), [d, p]);
@@ -683,10 +745,53 @@ function PoolEditRow({ p, pool, selected, onSave, onCancel, onDirty }: any) {
                 }`}
               />
               {errLine("route", errors.route)}
+              {check && (
+                <div
+                  className="mt-1.5 flex flex-col gap-0.5 text-[10.5px] leading-tight"
+                  data-pool-check={check.status}
+                >
+                  {check.findings.map((f: any, i: number) => (
+                    <div key={i} className="text-am-fg">
+                      {f.sev === "err" ? "×" : "!"} {f.msg}
+                    </div>
+                  ))}
+                  {check.status === "ok" && (
+                    <div className="text-gn-fg">
+                      ✓ Route check passed — {check.checked} point
+                      {check.checked === 1 ? "" : "s"} found in your navdata
+                    </div>
+                  )}
+                  {check.status === "vfr" && (
+                    <div className="text-tx7">VFR flight plan — not checked</div>
+                  )}
+                  {check.status === "out" && (
+                    <div className="text-tx7">
+                      No point of this route is in your navdata — nothing to judge
+                    </div>
+                  )}
+                  {check.status === "unchecked" && (
+                    <div className="text-tx7">No navdata loaded — only the syntax was checked</div>
+                  )}
+                  {check.outside > 0 && (
+                    <div className="text-tx7">
+                      {check.outside} point{check.outside === 1 ? "" : "s"} outside your navdata
+                      (not judged)
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
-            <div
-              className={`flex items-center gap-1.5 flex-none ${errors.route ? "mb-[18px]" : ""}`}
-            >
+            {/* Top-aligned with the route box: the check lines below it grow
+                the cell, and the keys stay where the eye left them. */}
+            <div className="flex items-center gap-1.5 flex-none self-start mt-[36px]">
+              <DeckKey
+                size="sm"
+                onClick={copyFpl}
+                title="Copy this flight plan as an ICAO FPL, to paste into Eurocontrol's public NOP (Flight Planning → IFPUV) — the real IFPS verdict. The check here is IFPS-style, against your sector files."
+              >
+                <Icon name="copy" size={12} />
+                COPY FPL
+              </DeckKey>
               <DeckKey size="sm" onClick={onCancel} title="Discard the changes (Escape)">
                 <Icon name="x" size={12} />
                 CANCEL
@@ -728,6 +833,11 @@ function PoolBody({
   setFArr,
   fSrc,
   setFSrc,
+  fProb,
+  setFProb,
+  checks,
+  routeCtx,
+  navAirac,
 }: any) {
   const [airacInput, setAiracInput] = useState(airac || "");
   useEffect(() => setAiracInput(airac || ""), [airac]);
@@ -814,11 +924,22 @@ function PoolBody({
     }
     return m;
   }, [pool]);
+  // Hover text of each row's check chip, built once per check result.
+  const checkTitles = useMemo(() => {
+    const m = new Map<string, string>();
+    if (routeCtx) for (const [id, r] of checks) m.set(id, routeCheckTitle(r, routeCtx));
+    return m;
+  }, [checks, routeCtx]);
+  const problems = useMemo(() => {
+    let n = 0;
+    for (const r of checks.values()) if (problemOf(r)) n++;
+    return n;
+  }, [checks]);
   const counts = useMemo(
     () => pool.reduce((a: any, p: any) => ((a[p.source] = (a[p.source] || 0) + 1), a), {}),
     [pool],
   );
-  const anyFilter = fQ || fDep || fArr || fSrc;
+  const anyFilter = fQ || fDep || fArr || fSrc || fProb;
 
   if (!pool.length)
     return (
@@ -841,6 +962,14 @@ function PoolBody({
           placeholder="2511"
           className={`${INPUT} w-[78px]`}
         />
+        {airac && navAirac && airac !== navAirac && (
+          <span
+            className="text-[10.5px] text-am-fg"
+            title="The pool's AIRAC differs from your navdata's — names that moved between cycles will show as problems"
+          >
+            ! navdata {navAirac}
+          </span>
+        )}
         {Object.entries(counts).map(([src, n]: any) => {
           const s = srcOf(src);
           return (
@@ -888,6 +1017,15 @@ function PoolBody({
             </option>
           ))}
         </select>
+        <Latch
+          on={fProb}
+          onClick={() => setFProb(!fProb)}
+          tone="am"
+          disabled={!problems && !fProb}
+          title="Show only the flights whose route check found a problem (× or !). IFPS-style check against your sector files — not a Eurocontrol validation."
+        >
+          PROBLEMS {problems}
+        </Latch>
         {anyFilter && (
           <DeckKey
             size="sm"
@@ -896,6 +1034,7 @@ function PoolBody({
               setFDep("");
               setFArr("");
               setFSrc("");
+              setFProb(false);
             }}
           >
             CLEAR FILTERS
@@ -929,7 +1068,12 @@ function PoolBody({
               <th className="text-left px-3 py-2">DEP</th>
               <th className="text-left px-3 py-2">ARR</th>
               <th className="text-left px-3 py-2">FL</th>
-              <th className="text-left px-3 py-2">ROUTE</th>
+              <th
+                className="text-left px-3 py-2"
+                title="The chip is an IFPS-style check of the route against your sector files (✓ fine · ! warning · × error) — hover a route for the findings"
+              >
+                ROUTE
+              </th>
               <th className="text-left px-3 py-2">SOURCE</th>
               <th className="text-left px-3 py-2">ADDED</th>
               <th className="w-[92px] px-3 py-2" />
@@ -946,6 +1090,8 @@ function PoolBody({
                   onSave={saveEdit}
                   onCancel={cancelEdit}
                   onDirty={setDirty}
+                  routeCtx={routeCtx}
+                  toast={toast}
                 />
               ) : (
                 <PoolRow
@@ -956,6 +1102,8 @@ function PoolBody({
                   routePreview={derived.get(p.id)?.routePreview}
                   addedStr={derived.get(p.id)?.addedStr}
                   nextCopy={derived.get(p.id)?.nextCopy}
+                  check={checks.get(p.id)}
+                  checkTitle={checkTitles.get(p.id)}
                   pulse={pulses.get(p.id)}
                   onToggle={toggleSel}
                   onEdit={requestEdit}
@@ -998,6 +1146,8 @@ export function FplnPoolTray(props: any) {
     onSetPoolAirac,
     onImportPool,
     onAddToBoard,
+    routeCtx,
+    navAirac,
   } = props;
 
   const [section, setSection] = useState<Section>("pool");
@@ -1011,6 +1161,7 @@ export function FplnPoolTray(props: any) {
   const [fDep, setFDep] = useState("");
   const [fArr, setFArr] = useState("");
   const [fSrc, setFSrc] = useState("");
+  const [fProb, setFProb] = useState(false);
   // Copies per selected entry for the footer's COPY ×N. The box keeps what is
   // typed while it has focus (so backspace-then-3 is 3, not 13) and settles to
   // the clamped 1..MAX_COPIES value on blur; the action always uses copyN.
@@ -1035,6 +1186,14 @@ export function FplnPoolTray(props: any) {
   const busyRef = useRef<any>({});
   const importRef = useRef<HTMLInputElement>(null);
 
+  // The route check of every entry (7.13.0) — cached per entry object in the
+  // context, so an edit re-checks only the entry it touched.
+  const checks = useMemo(() => {
+    const m = new Map<string, any>();
+    if (routeCtx) for (const p of pool) m.set(p.id, checkPoolEntry(p, routeCtx));
+    return m;
+  }, [pool, routeCtx]);
+
   const filtered = useMemo(
     () =>
       pool.filter((p: any) => {
@@ -1042,9 +1201,10 @@ export function FplnPoolTray(props: any) {
         if (fDep && p.origin !== fDep.toUpperCase()) return false;
         if (fArr && p.dest !== fArr.toUpperCase()) return false;
         if (fSrc && p.source !== fSrc) return false;
+        if (fProb && !problemOf(checks.get(p.id))) return false;
         return true;
       }),
-    [pool, fQ, fDep, fArr, fSrc],
+    [pool, fQ, fDep, fArr, fSrc, fProb, checks],
   );
 
   const ofp = simbriefCache.ofp;
@@ -1065,10 +1225,24 @@ export function FplnPoolTray(props: any) {
     pulseRows([id], "dk-row-edit");
     // A save that no longer matches the filter bar makes the row disappear —
     // say so, or it reads as lost. Informational, not a caution.
+    const before = pool.find((p: any) => p.id === id);
     const hidden =
       (fQ && !(value.callsign || "").includes(fQ.toUpperCase())) ||
       (fDep && value.origin !== fDep.toUpperCase()) ||
-      (fArr && value.dest !== fArr.toUpperCase());
+      (fArr && value.dest !== fArr.toUpperCase()) ||
+      (fProb &&
+        routeCtx &&
+        before &&
+        !problemOf(
+          checkPoolEntry(
+            {
+              ...before,
+              ...value,
+              flDefaulted: !!before.flDefaulted && +value.cruiseFL === before.cruiseFL,
+            },
+            routeCtx,
+          ),
+        ));
     if (hidden)
       toast(`${mono(value.callsign || "entry")} saved — hidden by the current filter`, "ok");
     return true;
@@ -1087,6 +1261,10 @@ export function FplnPoolTray(props: any) {
           route: ofp.route,
           cruiseFL: ofp.cruiseFL,
           squawk: ofp.squawk,
+          // Written explicitly (false too): the pool merges by callsign and
+          // would otherwise keep a stale flag from an earlier import.
+          flDefaulted: !!ofp.flDefaulted,
+          flightRules: "I",
         },
       ],
       "simbrief",
@@ -1105,6 +1283,11 @@ export function FplnPoolTray(props: any) {
         route: p.route,
         cruiseFL: p.cruiseFL || 350,
         squawk: p.squawk,
+        // Kept for the route check: a level VATSIM could not parse becomes
+        // FL350 here, and a VFR plan is not judged. Written explicitly — the
+        // pool merges by callsign and would keep a stale value.
+        flDefaulted: !p.cruiseFL,
+        flightRules: p.rules || "",
       }));
     if (!items.length) return;
     onAddToPool(items, "vatsim");
@@ -1115,8 +1298,9 @@ export function FplnPoolTray(props: any) {
   const poolToBoard = () => {
     const items = filtered.filter((p: any) => poolSel.has(p.id));
     if (!items.length) return;
-    setPoolSel(new Set());
-    onAddToBoard(items);
+    // The deck may first ask about flights with route problems; the selection
+    // stays until something is actually added, so CANCEL loses nothing.
+    onAddToBoard(items, () => setPoolSel(new Set()));
   };
   // Copies are whole entries under the next free A–Z callsign (see
   // duplicatePoolEntries). Here: the ceiling, the toast, and two things that
@@ -1431,6 +1615,11 @@ export function FplnPoolTray(props: any) {
             setFArr={setFArr}
             fSrc={fSrc}
             setFSrc={setFSrc}
+            fProb={fProb}
+            setFProb={setFProb}
+            checks={checks}
+            routeCtx={routeCtx}
+            navAirac={navAirac}
           />
         </div>
       </div>

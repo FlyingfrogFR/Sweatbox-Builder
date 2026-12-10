@@ -25,6 +25,8 @@ export function parseSimbriefOFP(d: any) {
   ).toUpperCase();
   const type = (d.aircraft?.icaocode || d.aircraft?.base_type || "").toUpperCase();
   const cruiseFL = Math.round((+d.general?.initial_altitude || 35000) / 100);
+  // The OFP had no level and FL350 was assumed — the pool's route check says so.
+  const flDefaulted = !+d.general?.initial_altitude;
   const route = (d.atc?.route || d.general?.route || "")
     .replace(origin, "")
     .replace(dest, "")
@@ -35,6 +37,7 @@ export function parseSimbriefOFP(d: any) {
     callsign,
     type,
     cruiseFL,
+    flDefaulted,
     route,
     squawk: d.atc?.sqwk || "2000",
   };
@@ -84,5 +87,7 @@ function vatsimRows(data: any, keep: (fp: any) => boolean) {
       squawk: p.flight_plan?.assigned_transponder || p.transponder || "2000",
       isPrefiled: !p.latitude,
       cruiseFL: Math.round(parseInt(p.flight_plan?.altitude || 0) / 100) || 0,
+      // I / V / Y / Z — the pool's route check leaves VFR plans alone.
+      rules: p.flight_plan?.flight_rules || "",
     }));
 }
