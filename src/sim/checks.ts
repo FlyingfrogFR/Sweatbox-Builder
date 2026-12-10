@@ -26,6 +26,11 @@ import { lint, type Nav } from "./engine";
  *   it never leaves the file, so all of its unresolved tokens are `head`.
  * - A route with no resolved point at all has no "beyond": everything is
  *   `tail`, and the callers show it as one fault.
+ *
+ * Written for the navdata the deck builds (navFromDeck): it carries no airway
+ * data, so every unresolved token is a point "not in the sector file". With a
+ * nav that does carry airways, an airway that "does not join the fixes around
+ * it" would be grouped with the points and lose its own reason.
  */
 export function splitUnresolved(
   ac: any,
