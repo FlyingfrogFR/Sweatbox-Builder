@@ -8,6 +8,50 @@ The app checks this repository for new versions on launch and shows you the
 notes for the release it is offering, so what you read here is what you read
 in the update prompt.
 
+## 7.14.0 — 2026-12-10
+
+- **PREVIEW: watch the scenario fly before you ship it.** A new **PREVIEW**
+  key sits in 3 · SHIP, next to EXPORT. It replays the exact file EXPORT
+  would write, without EuroScope: every aircraft appears at its start time
+  and flies its route on the CoFrance radar background. One slider scrubs
+  the whole session; **PLAY** runs it at ×1 to ×16 (Space plays and pauses,
+  ← and → move 30 seconds, with Shift 5 minutes, keys 1 to 5 set the speed).
+  Click an aircraft, or a row in the lists, to see its route, levels and
+  flight plan under SELECTED. PREVIEW only reads: it never changes the
+  scenario.
+- **CHECKS** lists what is wrong with the file before a trainee finds out:
+  a route point your sector file does not know, a callsign used twice, a
+  missing flight plan or pseudo-pilot, a REQALT fix that is not on the route,
+  a squawk EuroScope shows as a vehicle. Errors and warnings show first;
+  the rest is behind **NOTES**.
+  - A route that carries on after the flight has left your sector file (to
+    Italy, across the ocean) is one note per aircraft, not one error per
+    point. A point that is unknown between two known ones is an error, and
+    so is every unknown point of a flight that lands at an airport your
+    sector file contains — a misspelt last fix is still caught.
+  - Limit: on a flight that leaves your sector file, a misspelt point after
+    the last known one cannot be told from the rest of its route, so it is
+    in the note. SELECTED lists those points under "Beyond the file".
+- **SEPARATION** lists every pair that loses separation if nobody
+  intervenes, with the time; click one to jump there. The minimum is 3 NM
+  when the scenario has ILS lines and 5 NM otherwise (1000 ft either way),
+  and you can switch it.
+- **The map follows the session.** With ILS lines, PREVIEW opens on the
+  airport most of the traffic uses and marks the runways in use from those
+  lines. Without them it opens on the centre or airport the slot name or
+  the export plate states (a slot named `LFFF_2.3_CONFIG26` opens on the
+  Paris ACC maps), and only then guesses from the controller callsigns.
+  The unit menu and the runway summary let you choose otherwise; **FIT**
+  frames the whole scenario.
+- The maps are the vACC's public CoFrance maps, fetched when you open
+  PREVIEW, so they need an internet connection; without one you get the
+  traffic on a plain background. Routes need your navdata loaded in SETUP.
+- PREVIEW is a tester, not EuroScope. Speeds, climbs and descents come from
+  generic figures per aircraft category; an aircraft keeps its level until
+  it has to move to meet a REQALT, and reaches that level at the fix. Treat
+  the timing of a separation loss as an indication and check the session in
+  EuroScope before you run it.
+
 ## 7.13.0 — 2026-12-10
 
 - **The pool now checks its flight plans' routes.** Every entry in FPLN POOL
