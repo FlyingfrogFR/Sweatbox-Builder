@@ -47,11 +47,12 @@ import { Toasts, useToasts } from "./Toasts";
 import { SetupTray } from "./trays/SetupTray";
 import { FplnPoolTray } from "./trays/FplnPoolTray";
 import { BuildTray } from "./trays/BuildTray";
+import { PreviewTray } from "./trays/PreviewTray";
 
 // Registers S1/S2 into the plugin registry (side-effect import kept for the
 // GROUND tray, which renders the registered S1 panel).
 
-export type TrayId = "setup" | "pool" | "build" | null;
+export type TrayId = "setup" | "pool" | "build" | "preview" | null;
 
 export default function DeckApp() {
   const { theme, toggle } = useTheme();
@@ -917,6 +918,16 @@ export default function DeckApp() {
               setTray(null);
               toast(`${count} ground aircraft spawned`, "ok");
             }}
+          />
+          <PreviewTray
+            open={tray === "preview"}
+            close={() => setTray(null)}
+            output={output}
+            waypoints={waypoints}
+            airports={airports}
+            runways={runways}
+            stars={stars}
+            toast={toast}
           />
         </div>
 
