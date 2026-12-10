@@ -12,6 +12,7 @@ import { Tray } from "../Tray";
 import { DeckKey, Latch } from "../ui";
 import * as E from "../../sim/engine";
 import { navFromDeck } from "../../sim/navFromDeck";
+import { checks, splitUnresolved } from "../../sim/checks";
 import * as M from "../../sim/cofrance";
 
 const D2R = Math.PI / 180;
@@ -68,7 +69,7 @@ function computeSim(output: string, nav: E.Nav | null): Sim {
     const nearField = scn.ils.some((l: any) => E.distNM(a.lat, a.lon, l.lat, l.lon) < 12);
     return nearField && a.alt < 8000 ? "dep" : scn.ils.length && a.dest === top ? "arr" : "ovf";
   });
-  return { scn, routes, tracks, kinds, issues: E.lint(scn, nav, routes), T, noNav: !nav };
+  return { scn, routes, tracks, kinds, issues: checks(scn, nav, routes), T, noNav: !nav };
 }
 
 /** A scenario's identity: its main airport, ILS lines and first controller.
@@ -99,6 +100,7 @@ export function PreviewTray({
   runways,
   stars,
   toast,
+  icao,
 }: any) {
   // ---------- the replay, recomputed only while open (the last one kept) ----------
   const lastSim = useRef<{ key: any[]; sim: Sim } | null>(null);
@@ -162,8 +164,8 @@ export function PreviewTray({
   const autoPick = useMemo(() => {
     const us = maps.units;
     if (!us.length) return null;
-    return M.autoUnit(us, sim?.scn) || us.find((u) => u.key === "LFPG") || us[0];
-  }, [maps.units, sim]);
+    return M.autoUnit(us, sim?.scn, icao) || us.find((u) => u.key === "LFPG") || us[0];
+  }, [maps.units, sim, icao]);
   const picked = unitPick && unitPick.id === scnId ? unitPick.label : "";
   const unit = useMemo(
     () => (picked && maps.units.find((u) => u.label === picked)) || autoPick,
@@ -694,6 +696,9 @@ export function PreviewTray({
     nInfo = issues.length - nErr - nWarn;
   const a = sim && sel >= 0 ? sim.scn.aircraft[sel] : null,
     r = sim && sel >= 0 ? sim.routes[sel] : null;
+  // Unresolved points of the selected route: real faults, and the route's
+  // tail beyond the sector file (see sim/checks.ts).
+  const selSplit = a && r ? splitUnresolved(a, r) : { head: [], tail: [] };
   const kv = (k: string, v: any) => (
     <div className="flex gap-2">
       <span className="w-[86px] flex-none text-tx7">{k}</span>
@@ -897,11 +902,18 @@ export function PreviewTray({
                   )}
                   {a.routeFromFp && kv("Route source", "flight plan route (no $ROUTE given)")}
                   {a.reqAlt && kv("REQALT", `${a.reqAlt.fix} at ${a.reqAlt.alt} ft`)}
-                  {r.unresolved.length > 0 &&
+                  {selSplit.head.length > 0 &&
                     kv(
                       "Not resolved",
                       <span className="text-am-fg">
-                        {r.unresolved.map((u: any) => u.name).join(" ")}
+                        {selSplit.head.map((u: any) => u.name).join(" ")}
+                      </span>,
+                    )}
+                  {selSplit.tail.length > 0 &&
+                    kv(
+                      r.pts.length ? "Beyond the file" : "Not resolved",
+                      <span className={r.pts.length ? "" : "text-am-fg"}>
+                        {selSplit.tail.map((u: any) => u.name).join(" ")}
                       </span>,
                     )}
                   {r.skipped.length > 0 &&

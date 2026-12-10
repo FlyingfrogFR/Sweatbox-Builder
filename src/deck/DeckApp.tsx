@@ -928,6 +928,7 @@ export default function DeckApp() {
             runways={runways}
             stars={stars}
             toast={toast}
+            icao={exportSettings.icao}
           />
         </div>
 

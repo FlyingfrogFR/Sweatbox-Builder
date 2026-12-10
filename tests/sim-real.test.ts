@@ -16,10 +16,10 @@ import {
   resolveRoute,
   simulate,
   probeConflicts,
-  lint,
   distNM,
 } from "../src/sim/engine";
 import { navFromDeck } from "../src/sim/navFromDeck";
+import { checks, splitUnresolved } from "../src/sim/checks";
 import { parseSectorFile } from "../src/parsers/sct";
 import { parseESE } from "../src/parsers/ese";
 
@@ -109,12 +109,15 @@ describe.skipIf(!SECTORS)("real data (SBX_SECTORS)", () => {
         });
         const flying = tracks.filter((t: any) => t.n);
         const conflicts = probeConflicts(flying, { latSep: scn.ils.length ? 3 : 5, vertSep: 1000 });
-        const issues = lint(scn, pair.nav, routes);
+        // What the tray lists: lint, with each route's tail beyond the sector
+        // file grouped into one note (src/sim/checks.ts).
+        const issues = checks(scn, pair.nav, routes);
         let T = 0;
         for (const tr of flying) T = Math.max(T, tr.t0 + tr.n * tr.dt);
         // Tokens, not points: a STAR expands to several points from one token.
         let tokens = 0,
-          dropped = 0;
+          dropped = 0,
+          nBeyond = 0;
         scn.aircraft.forEach((a: any) => {
           const toks = a.routeTokens.filter((t: any) => !GROUP.test(t.name));
           tokens += toks.length;
@@ -130,12 +133,16 @@ describe.skipIf(!SECTORS)("real data (SBX_SECTORS)", () => {
         const nUnres = routes.reduce((n: number, r: any) => n + r.unresolved.length, 0),
           nSkip = routes.reduce((n: number, r: any) => n + r.skipped.length, 0);
         routes.forEach((r: any, i: number) => {
+          const { tail } = splitUnresolved(scn.aircraft[i], r);
+          const beyond = r.pts.length ? new Set(tail) : new Set();
+          nBeyond += beyond.size;
           for (const u of r.unresolved)
             unresolved.push({
               sector: pair.name,
               file: rel,
               callsign: scn.aircraft[i].callsign,
               token: u.name,
+              where: beyond.has(u) ? "beyond the file" : "ON THE ROUTE",
               why: u.why,
             });
         });
@@ -145,6 +152,7 @@ describe.skipIf(!SECTORS)("real data (SBX_SECTORS)", () => {
           aircraft: scn.aircraft.length,
           resolved: tokens - nUnres - nSkip - dropped,
           unresolved: nUnres,
+          "of which beyond the file": nBeyond,
           skipped: nSkip,
           points: routes.reduce((n: number, r: any) => n + r.pts.length, 0),
           errors: issues.filter((i: any) => i.level === "error").length,

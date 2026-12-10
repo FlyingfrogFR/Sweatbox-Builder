@@ -554,11 +554,22 @@ export function drawMap(
   ctx.setLineDash([]);
 }
 
-/** The unit for a scenario (autoUnit in app.js): its most common airport
- *  when it has ILS lines, else the first four letters of a controller or
- *  pseudo-pilot callsign. */
-export function autoUnit(units: MapUnit[], scn: any): MapUnit | null {
-  if (!scn || !units.length) return null;
+/** The unit for a scenario. First the scenario's own ICAO when the deck knows
+ *  it (the export plate: LFPG → that airport's unit, LFFF → that centre's
+ *  maps) — a real Paris session lists only its NEIGHBOURS as controllers, so
+ *  the callsigns alone picked Reims. Then, as in app.js: its most common
+ *  airport when it has ILS lines, else the first four letters of a controller
+ *  or pseudo-pilot callsign. */
+export function autoUnit(units: MapUnit[], scn: any, icao?: string): MapUnit | null {
+  if (!units.length) return null;
+  const own = String(icao || "").toUpperCase();
+  const named =
+    own &&
+    (units.find((u) => u.key === own) ||
+      units.find((u) => u.acc === own && /UIR/.test(u.key)) ||
+      units.find((u) => u.acc === own && u.key === "_maps"));
+  if (named) return named;
+  if (!scn) return null;
   const A = scn.aircraft,
     cnt: Record<string, number> = {};
   let pick: MapUnit | undefined;
