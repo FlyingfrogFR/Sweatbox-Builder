@@ -16,9 +16,9 @@ in the update prompt.
   and flies its route on the CoFrance radar background. One slider scrubs
   the whole session; **PLAY** runs it at ×1 to ×16 (Space plays and pauses,
   ← and → move 30 seconds, with Shift 5 minutes, keys 1 to 5 set the speed).
-  Click an aircraft, or a row in the lists, to see its route, levels and
-  flight plan under SELECTED. PREVIEW only reads: it never changes the
-  scenario.
+  Click an aircraft, or a row in the lists, to see where it starts, the
+  route it flies and its REQALT under SELECTED. PREVIEW only reads: it never
+  changes the scenario.
 - **CHECKS** lists what is wrong with the file before a trainee finds out:
   a route point your sector file does not know, a callsign used twice, a
   missing flight plan or pseudo-pilot, a REQALT fix that is not on the route,
@@ -32,25 +32,32 @@ in the update prompt.
   - Limit: on a flight that leaves your sector file, a misspelt point after
     the last known one cannot be told from the rest of its route, so it is
     in the note. SELECTED lists those points under "Beyond the file".
-- **SEPARATION** lists every pair that loses separation if nobody
-  intervenes, with the time; click one to jump there. The minimum is 3 NM
-  when the scenario has ILS lines and 5 NM otherwise (1000 ft either way),
-  and you can switch it.
+- **SEPARATION** lists the pairs that lose separation if nobody intervenes,
+  with the time each loss starts; click one to jump to the moment the two
+  are closest. The minimum is 3 NM when the scenario has ILS lines and 5 NM
+  otherwise (1000 ft either way), and you can switch it.
 - **The map follows the session.** With ILS lines, PREVIEW opens on the
-  airport most of the traffic uses and marks the runways in use from those
-  lines. Without them it opens on the centre or airport the slot name
-  spells (a slot named `LFFF_2.3_CONFIG26` opens on the Paris ACC maps),
-  and only then guesses from the controller callsigns.
-  The unit menu and the runway summary let you choose otherwise; **FIT**
-  frames the whole scenario.
+  airport most of the traffic uses, when CoFrance has maps for it, and
+  marks the runways in use from those lines. Without them it opens on the
+  centre or airport the slot name spells (a slot named `LFFF_2.3_CONFIG26`
+  opens on the Paris ACC maps), and only then guesses the centre from the
+  controller callsigns. When nothing names a unit it opens on LFPG. The
+  unit menu and the runway summary let you choose otherwise; **FIT** frames
+  the whole scenario.
 - The maps are the vACC's public CoFrance maps, fetched when you open
   PREVIEW, so they need an internet connection; without one you get the
   traffic on a plain background. Routes need your navdata loaded in SETUP.
-- PREVIEW is a tester, not EuroScope. Speeds, climbs and descents come from
-  generic figures per aircraft category; an aircraft keeps its level until
-  it has to move to meet a REQALT, and reaches that level at the fix. Treat
-  the timing of a separation loss as an indication and check the session in
-  EuroScope before you run it.
+- PREVIEW is a tester, not EuroScope:
+  - Speeds, climbs and descents come from generic figures per aircraft
+    category. An aircraft keeps its level until it has to move to meet a
+    REQALT and aims to be at that level at the fix; one that starts too
+    close to the fix arrives high or low.
+  - **Ground traffic is not modelled.** Aircraft that GROUND parks at field
+    elevation are replayed as if they flew off their stand at their start
+    time, so in a ground session ignore the SEPARATION rows and the route
+    CHECKS for them.
+  - Treat the timing of a separation loss as an indication and check the
+    session in EuroScope before you run it.
 
 ## 7.13.0 — 2026-12-10
 
