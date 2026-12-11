@@ -112,6 +112,10 @@ export default function DeckApp() {
   const [firBounds, setFirBounds] = useState<any>({});
   const [gates, setGates] = useState<any[]>([]);
   const [navMeta, setNavMeta] = useState<any>({});
+  // What the navdata loader writes from: two loads landing between two
+  // renders must not each start from the same, older navMeta.
+  const navMetaRef = useRef<any>(navMeta);
+  navMetaRef.current = navMeta;
   const [loaded, setLoaded] = useState(false);
   const [navAirac, setNavAirac] = useState("");
   const [poolAirac, setPoolAirac] = useState("");
@@ -844,7 +848,7 @@ export default function DeckApp() {
             onLoadNav={(n: any) => {
               // One call for both kinds, so one navMeta is written: a package
               // dropped whole loads its .sct and its .ese in the same breath.
-              const m = { ...navMeta };
+              const m = { ...navMetaRef.current };
               if (n.sct) {
                 const d = n.sct.data;
                 setWaypoints(d.waypoints);
@@ -871,6 +875,7 @@ export default function DeckApp() {
                 m.eseAt = Date.now();
                 m.eseFiles = n.ese.files || [];
               }
+              navMetaRef.current = m;
               setNavMeta(m);
               storage.set(KEYS.navMeta, m);
             }}

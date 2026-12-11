@@ -240,6 +240,7 @@ export function NavdataSection({
   const [explorer, setExplorer] = useState<Explorer>("waypoints");
   const [filter, setFilter] = useState("");
   const bundleRef = useRef<HTMLInputElement>(null);
+  const reading = useRef(false);
   useEffect(() => setFilter(""), [explorer]);
 
   const rampAirports = useMemo(() => Object.keys(rampAgent || {}).sort(), [rampAgent]);
@@ -356,6 +357,17 @@ export function NavdataSection({
    *  extension when it is .sct or .ese (a whole package dropped on either card
    *  sorts itself out) and by the card it landed on otherwise. */
   async function loadNav(card: NavKind, files: File[], pasted?: string) {
+    // One load at a time: what is read below is merged into the navdata as it
+    // is NOW, and a second load started meanwhile would merge into the same.
+    if (reading.current) return toast("Still reading the previous files", "warn");
+    reading.current = true;
+    try {
+      await readNav(card, files, pasted);
+    } finally {
+      reading.current = false;
+    }
+  }
+  async function readNav(card: NavKind, files: File[], pasted?: string) {
     const sources =
       pasted !== undefined
         ? [{ name: PASTED, text: async () => pasted }]
@@ -476,10 +488,8 @@ export function NavdataSection({
     const again = got
       .filter((g) => g.name !== PASTED && loadedNames.has(g.name))
       .map((g) => g.name);
-    const nothingNew =
-      rows.every((x) => x.merge === x.now) &&
-      !joined.length &&
-      (!m.ese || JSON.stringify(m.ese.data.firBounds) === JSON.stringify(firBounds || {}));
+    // (a FIR outlined for the first time shows in its row; one that grew is in `joined`)
+    const nothingNew = rows.every((x) => x.merge === x.now) && !joined.length;
     if (nothingNew)
       notes.push(
         `Everything in ${got.length === 1 ? "this file" : "these files"} is already loaded: MERGE would change nothing.`,
