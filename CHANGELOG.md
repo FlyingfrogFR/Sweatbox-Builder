@@ -8,7 +8,7 @@ The app checks this repository for new versions on launch and shows you the
 notes for the release it is offering, so what you read here is what you read
 in the update prompt.
 
-## 7.14.0 — 2026-12-10
+## 7.14.0 — 2026-12-11
 
 - **PREVIEW: watch the scenario fly before you ship it.** A new **PREVIEW**
   key sits in 3 · SHIP, next to EXPORT. It replays the exact file EXPORT
