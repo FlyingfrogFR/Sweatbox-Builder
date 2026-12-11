@@ -103,9 +103,10 @@ export default function DeckApp() {
   } | null>(null);
   const storageAlertRef = useRef(false);
   // Every key whose last write was refused and that has not been stored
-  // since (LATER does not empty it). FREE SPACE retries the ones it has a
-  // source for — the pool, the navdata — and metaToStore reads it to know
-  // which kind of navdata is in memory only.
+  // since (LATER does not empty it; sb:meta stays in it for as long as a kind
+  // of navdata is unsaved). FREE SPACE retries the ones it has a source for —
+  // the pool, the navdata — and metaToStore reads it to know which kind of
+  // navdata is in memory only.
   const refusedKeys = useRef<Set<string>>(new Set());
   // LATER buys a minute: the 2 s autosave would otherwise reopen the dialog
   // on the very next keystroke.
@@ -161,12 +162,17 @@ export default function DeckApp() {
     if (!fromDisk.length) return m;
     const d = storage.get(KEYS.navMeta);
     const disk = d && typeof d === "object" ? d : {}; // (a bundle may have stored anything)
-    const out = { ...m };
+    const out = m && typeof m === "object" ? { ...m } : {};
     for (const f of fromDisk) {
       if (f in disk) out[f] = disk[f];
       else delete out[f];
     }
     return out;
+  };
+  /** sb:meta has just been stored: it is no longer pending once no list is. */
+  const metaStored = () => {
+    if (![...SCT_KEYS, ...ESE_KEYS].some((k) => refusedKeys.current.has(k)))
+      refusedKeys.current.delete(KEYS.navMeta);
   };
   const [loaded, setLoaded] = useState(false);
   const [navAirac, setNavAirac] = useState("");
@@ -371,7 +377,15 @@ export default function DeckApp() {
     put(KEYS.firBounds, b.firBounds || {}, setFirBounds);
     put(KEYS.gates, b.gates || [], setGates);
     const meta = b.navMeta || { sctAt: Date.now(), eseAt: Date.now() };
-    put(KEYS.navMeta, meta, setNavMeta);
+    // In memory the bundle's own. On disk a kind with a list that was refused
+    // keeps the names and time that are there, as after a refused load — and
+    // no mark: the lists above went in one by one, so its ESE lists are then
+    // of two loads and nothing vouches for their shape (oldEse goes by what
+    // it sees). FREE SPACE stores the missing lists with the bundle's sb:meta.
+    setNavMeta(meta);
+    const onDisk = metaToStore(meta, []);
+    if (ESE_KEYS.some((k) => refusedKeys.current.has(k))) delete onDisk.eseGen; // (a copy then)
+    if (storage.set(KEYS.navMeta, onDisk)) metaStored();
     if (b.airac) setNavAirac(b.airac);
   }
   function applyPoolBundle(b: any) {
@@ -946,6 +960,7 @@ export default function DeckApp() {
               // that is open by then writes them from memory, again as a set.
               if (storeTogether(writes)) {
                 for (const k of lists) refusedKeys.current.delete(k);
+                metaStored();
               } else {
                 for (const [k] of writes) refusedKeys.current.add(k);
                 // the dialog measured the store in the middle of the write
@@ -962,7 +977,7 @@ export default function DeckApp() {
               for (const k of SCT_KEYS) refusedKeys.current.delete(k);
               const m = { ...navMeta, sctAt: null, sctFiles: [] };
               setNavMeta(m);
-              storage.set(KEYS.navMeta, metaToStore(m, SCT_KEYS));
+              if (storage.set(KEYS.navMeta, metaToStore(m, SCT_KEYS))) metaStored();
             }}
             onResetEse={() => {
               setPositions([]);
@@ -979,7 +994,7 @@ export default function DeckApp() {
               const m = { ...navMeta, eseAt: null, eseFiles: [] };
               delete m.eseGen;
               setNavMeta(m);
-              storage.set(KEYS.navMeta, metaToStore(m, ESE_KEYS));
+              if (storage.set(KEYS.navMeta, metaToStore(m, ESE_KEYS))) metaStored();
             }}
             onLoadRampAgent={(p: any) => setRampAgent((prev: any) => ({ ...prev, [p.icao]: p }))}
             onLoadRampConfig={setRampConfigState}

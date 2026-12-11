@@ -559,179 +559,257 @@ export const ESE_GEN = 712;
  *  version" hints go, "inside the FIR" is then judged on whatever part a merge
  *  brought) — so such data is replaced, never merged into.
  *
- *  `gen` is the mark stored with the data (sb:meta eseGen). With it the data
- *  is known to be whole and of today's shape, whatever it looks like: a file
- *  whose every sector is open (a circle in the border) has lines without
- *  numbers too. Data stored before the mark existed is judged on what is
- *  seen, and "lines" then says what that is, not when it was stored. */
+ *  COPX without the key are proof, whatever else is there. Lines without
+ *  numbers are not: a file whose every sector is open (a circle in the
+ *  border) has only such lines. `gen` settles that case — the mark stored
+ *  with the data (sb:meta eseGen) says its lines came from a parse of today's
+ *  kind. Without the mark "lines" says what is seen, not when it was stored. */
 export function oldEse(
   d: Partial<EseData> | null | undefined,
   gen?: unknown,
 ): false | "copx" | "lines" {
-  if (typeof gen === "number" && gen >= ESE_GEN) return false;
   const copx = d?.copx || [];
   if (copx.length && !copx.some((c) => c && "climbLevel" in c)) return "copx";
+  if (typeof gen === "number" && gen >= ESE_GEN) return false;
   const lines = Object.values(d?.firBounds || {}).flat();
   return lines.length && !lines.some((sg) => Array.isArray(sg) && sg.length > 6) ? "lines" : false;
 }
 
 // ---------- the order to take a batch in ----------
 // Among the files of one batch the first one wins a key, as loaded data does
-// over anything new. When the batch is a REPLACE by packages that are loaded
-// — a refresh — the order therefore decides whether each name stays where it
-// is. A picker hands files over in an order of its own, and the loaded file
-// list cannot always say which file is which: navdata from before 7.15.0 is
-// "earlier data", and a new AIRAC cycle may come under new file names. So the
-// order is read from the DATA: of the orders there are, the one after which
-// the fewest keys that are loaded now would resolve to something else.
+// over anything new. So a REPLACE by the packages that are loaded — a refresh
+// — must take them in the order the loaded data was built in, or the names
+// the first package won go to another. Where the loaded file list names every
+// picked file that order is known, and the deck uses it. Where it does not —
+// navdata from before 7.15.0 is "earlier data", pasted text has no name, a
+// new cycle may come under new file names — it is read from the loaded lists:
+//
+// A loaded list is the first file's entries, then what the second file added,
+// then the third's: every key sits in the stretch of the file that brought
+// it. A key only ONE of the picked files holds can therefore only sit in that
+// file's own stretch, so the file whose own keys come first was loaded first.
+// With the files that were loaded this is exact.
+//
+// Each list is read twice. By NAME (the key the merge goes by): which names a
+// file holds, whatever it says about them — a newer cycle that moved a fix or
+// revised a STAR still holds the name, so what it changed does not count
+// against it (a refresh is there to bring changes). And by ENTRY (the name
+// with its place, the line with its details): a name two packages place
+// differently is loaded as the first one's entry, which only that one holds —
+// what places a small package whose names all recur in a bigger one. The two
+// readings are added up; thousands of entries in their stretches outweigh the
+// few a new cycle moves out of them.
+//
+// All of this is about files that ARE loaded packages. A file that is new —
+// it may share a name or two with what is loaded — is not placed by it: it
+// goes after the loaded ones, in the order given (loadedPackage tells the two
+// apart).
 
-const grouped = (l: any[] | undefined, key: (x: any) => string) => {
-  const m = new Map<string, any[]>();
-  for (const x of l || []) {
-    const k = key(x);
-    const g = m.get(k);
-    if (g) g.push(x);
-    else m.set(k, [x]);
+/** One loaded list and each file's list of the same kind. */
+interface Layout {
+  loaded: any[] | undefined;
+  files: (any[] | undefined)[];
+  key: (x: any) => string;
+}
+
+/** Pairs (x of a, y of b) with x before y; both sorted. */
+function pairsBefore(a: number[], b: number[]) {
+  let n = 0;
+  let j = 0;
+  for (const x of a) {
+    while (j < b.length && b[j] < x) j++;
+    n += b.length - j;
   }
-  return m;
-};
+  return n;
+}
+
+/** The order the loaded lists were built in, as far as they show it (indices
+ *  into the files). `prior` breaks ties and places the files the lists say
+ *  nothing about — after the ones they do place. */
+export function builtOrder(lists: Layout[], prior?: number[]): number[] {
+  const n = lists[0]?.files.length || 0;
+  const given = prior || Array.from({ length: n }, (_, i) => i);
+  if (n < 2) return given;
+  const L = lists.map(({ loaded, files, key }) => ({
+    seq: [...new Set((loaded || []).map(key))],
+    has: files.map((f) => new Set((f || []).map(key))),
+  }));
+  const left = new Set(given);
+  const order: number[] = [];
+  const taken = L.map(() => new Set<string>());
+  while (left.size > 1) {
+    // each file's own keys: the loaded keys it alone holds among the files left,
+    // by their place in the list (keys of files already placed are out of it)
+    const own = new Map<number, number[][]>();
+    for (const i of left)
+      own.set(
+        i,
+        L.map(() => []),
+      );
+    L.forEach((l, li) => {
+      let at = 0;
+      for (const k of l.seq) {
+        if (taken[li].has(k)) continue;
+        let holder = -1;
+        let holders = 0;
+        for (const i of left)
+          if (l.has[i].has(k)) {
+            holder = i;
+            holders++;
+          }
+        if (!holders) continue;
+        if (holders === 1) (own.get(holder) as number[][])[li].push(at);
+        at++;
+      }
+    });
+    const told = given.filter(
+      (i) => left.has(i) && (own.get(i) as number[][]).some((p) => p.length),
+    );
+    if (!told.length) break;
+    // f was loaded before g when f's own keys come before g's, list by list
+    const before = (f: number, g: number) =>
+      L.reduce((d, _, li) => {
+        const a = (own.get(f) as number[][])[li];
+        const b = (own.get(g) as number[][])[li];
+        return d + pairsBefore(a, b) - pairsBefore(b, a);
+      }, 0);
+    let first = told[0];
+    let most = -1;
+    for (const f of told) {
+      const wins = told.filter((g) => g !== f && before(f, g) > 0).length;
+      if (wins > most) [first, most] = [f, wins];
+    }
+    order.push(first);
+    left.delete(first);
+    L.forEach((l, li) => {
+      for (const k of l.has[first]) taken[li].add(k);
+    });
+  }
+  return [...order, ...given.filter((i) => left.has(i))];
+}
+
+/** A file counts as one of the loaded packages, or a newer cycle of one, when
+ *  at least this share of its names is loaded: every name of a package that
+ *  was loaded is, whoever won it, and a new cycle adds few. (Two packages of
+ *  neighbouring regions share about half.) */
+export const LOADED_SHARE = 0.9;
+
+/** The files that are loaded packages, in the order the loaded data was built
+ *  in; then the others as `prior` has them. `byName` are the readings (indices
+ *  into `lists`) whose keys are names. */
+function refreshOrder(lists: Layout[], byName: number[], prior?: number[]): number[] {
+  const n = lists[0]?.files.length || 0;
+  const given = prior || Array.from({ length: n }, (_, i) => i);
+  const was = byName.map((li) => new Set((lists[li].loaded || []).map(lists[li].key)));
+  const loadedPackage = (i: number) => {
+    let all = 0;
+    let there = 0;
+    byName.forEach((li, j) => {
+      for (const k of new Set((lists[li].files[i] || []).map(lists[li].key))) {
+        all++;
+        if (was[j].has(k)) there++;
+      }
+    });
+    // (a file with no names at all — an ESE of sectors and COPX only — cannot be
+    // judged this way: it is placed by its entries, if they say anything)
+    return there >= LOADED_SHARE * all;
+  };
+  const these = given.filter(loadedPackage);
+  const built = builtOrder(lists.map((l) => ({ ...l, files: these.map((i) => l.files[i]) })));
+  return [...built.map((j) => these[j]), ...given.filter((i) => !these.includes(i))];
+}
+
 const nameKey = (x: any) => up(x?.name);
+const fixEntry = (x: any) => `${up(x?.name)}|${x?.type}|${x?.lat}|${x?.lon}`;
+const whole = (x: any) => JSON.stringify(x);
+const starName = (x: any) => `${up(x?.airport)}|${up(x?.runway)}|${x?.name}`;
+
+/** Sector files in the order the loaded sector data was built in. */
+export function sctBuiltOrder(loaded: SctData, files: SctData[], prior?: number[]): number[] {
+  const read = (pick: (d: SctData) => any[], ...keys: ((x: any) => string)[]) =>
+    keys.map((key) => ({ loaded: pick(loaded), files: files.map(pick), key }));
+  return refreshOrder(
+    [
+      ...read((d) => d.waypoints, nameKey, fixEntry),
+      ...read((d) => d.airports, nameKey, fixEntry),
+      ...read((d) => d.runways, runwayKey, whole),
+    ],
+    [0, 2, 4],
+    prior,
+  );
+}
+
+/** ESE files in the order the loaded ESE data was built in. */
+export function eseBuiltOrder(loaded: EseData, files: EseData[], prior?: number[]): number[] {
+  const read = (pick: (d: EseData) => any[], ...keys: ((x: any) => string)[]) =>
+    keys.map((key) => ({ loaded: pick(loaded), files: files.map(pick), key }));
+  return refreshOrder(
+    [
+      ...read((d) => d.positions, positionKey, whole),
+      ...read((d) => d.stars, starName, starKey),
+      ...read((d) => d.copx, copxKey),
+      ...read((d) => d.gates, gateKey),
+    ],
+    [0, 2],
+    prior,
+  );
+}
+
+// ---------- what a REPLACE would change of what is loaded ----------
+// Counted from the plan, for the deck to say before anything is stored. An
+// entry counts as changed by what the readers get: most take the first entry
+// of a name, one takes the last, the route check keeps every place — so a
+// name is the same only when it has as many entries as before, each where its
+// counterpart is.
+function changed(
+  loaded: any[] | undefined,
+  after: any[] | undefined,
+  key: (x: any) => string,
+  same: (o: any, x: any) => boolean,
+): Set<string> {
+  const group = (l: any[] | undefined) => {
+    const m = new Map<string, any[]>();
+    for (const x of l || []) {
+      const k = key(x);
+      const g = m.get(k);
+      if (g) g.push(x);
+      else m.set(k, [x]);
+    }
+    return m;
+  };
+  const was = group(loaded);
+  const out = new Set<string>();
+  for (const [k, now] of group(after)) {
+    const then = was.get(k);
+    if (then && (then.length !== now.length || then.some((o, i) => !same(o, now[i])))) out.add(k);
+  }
+  return out;
+}
 const isNear = (o: any, x: any) => distanceNm(+o.lat, +o.lon, +x.lat, +x.lon) <= SAME_PLACE_NM;
 const isSame = (o: any, x: any) => JSON.stringify(o) === JSON.stringify(x);
-const starName = (s: any) => `${up(s?.airport)}|${up(s?.runway)}|${s?.name}`;
 
-/** For each file: the loaded keys it holds, true where its first entry of the
- *  key is `as` one of the loaded ones (or, with `first`, as the first of them:
- *  what a reader that takes the first match would get). */
-function agreement(
-  loaded: any[] | undefined,
-  files: (any[] | undefined)[],
-  tag: string,
-  key: (x: any) => string,
-  as: (o: any, x: any) => boolean,
-  out: Map<string, boolean>[],
-  first = false,
-) {
-  const was = grouped(loaded, key);
-  files.forEach((f, i) => {
-    for (const [k, mine] of grouped(f, key)) {
-      const there = was.get(k);
-      if (there)
-        out[i].set(
-          `${tag}|${k}`,
-          (first ? there.slice(0, 1) : there).some((o) => as(o, mine[0])),
-        );
-    }
-  });
-}
-
-/** Sector files against the loaded sector data: fix and airport names by
- *  place, runways by their details. */
-export function sctAgrees(loaded: SctData, files: SctData[]): Map<string, boolean>[] {
-  const out = files.map(() => new Map<string, boolean>());
-  const of = (pick: (d: SctData) => any[]) => files.map((f) => pick(f));
-  agreement(
-    loaded.waypoints,
-    of((d) => d.waypoints),
-    "w",
-    nameKey,
-    isNear,
-    out,
-  );
-  agreement(
-    loaded.airports,
-    of((d) => d.airports),
-    "a",
-    nameKey,
-    isNear,
-    out,
-  );
-  agreement(
-    loaded.runways,
-    of((d) => d.runways),
-    "r",
-    runwayKey,
-    isSame,
-    out,
-  );
-  return out;
-}
-
-/** ESE files against the loaded ESE data: positions by their details, and of
- *  the STARs that share airport, runway and name, the one that comes first. */
-export function eseAgrees(loaded: EseData, files: EseData[]): Map<string, boolean>[] {
-  const out = files.map(() => new Map<string, boolean>());
-  const of = (pick: (d: EseData) => any[]) => files.map((f) => pick(f));
-  agreement(
-    loaded.positions,
-    of((d) => d.positions),
-    "p",
-    positionKey,
-    isSame,
-    out,
-  );
-  const sameStar = (o: any, x: any) => starKey(o) === starKey(x);
-  agreement(
-    loaded.stars,
-    of((d) => d.stars),
-    "s",
-    starName,
-    sameStar,
-    out,
-    true,
-  );
-  return out;
-}
-
-/** The order to take the files in (indices into `agrees`, one map per file as
- *  sctAgrees / eseAgrees give them): the one in which the fewest loaded keys
- *  go to a file that holds them otherwise than they are loaded. Among equals,
- *  the one closest to `prior` — which is also the answer when nothing is at
- *  stake, and for more than six files (720 orders are tried, not more). */
-export function keepOrder(
-  agrees: Map<string, boolean>[],
-  prior: number[] = agrees.map((_, i) => i),
-): number[] {
-  const n = agrees.length;
-  if (n < 2 || n > 6) return prior;
-  // A key matters when one file holds it as loaded and another does not. All
-  // that counts then is which files hold it and which of them as loaded —
-  // two bit sets — and how many keys share that pattern.
-  const held = new Map<string, [number, number]>();
-  agrees.forEach((m, i) => {
-    for (const [k, ok] of m) {
-      const p = held.get(k) || [0, 0];
-      p[0] |= 1 << i;
-      if (ok) p[1] |= 1 << i;
-      held.set(k, p);
-    }
-  });
-  const patterns = new Map<number, number>();
-  for (const [has, ok] of held.values())
-    if (ok && ok !== has) patterns.set(has * 64 + ok, (patterns.get(has * 64 + ok) || 0) + 1);
-  if (!patterns.size) return prior;
-  /** Loaded keys that would resolve otherwise: the first file that holds the key decides. */
-  const cost = (order: number[]) => {
-    let c = 0;
-    for (const [p, keys] of patterns) {
-      const first = order.find((i) => (p >> 6) & (1 << i)) as number;
-      if (!(p & 63 & (1 << first))) c += keys;
-    }
-    return c;
+/** Loaded fix and airport names (upper case) that `after` has at other places,
+ *  or at more or fewer; loaded runways ("LFAA 09/27") it has with other details. */
+export function sctChanged(
+  loaded: SctData,
+  after: SctData,
+): { fixes: Set<string>; airports: Set<string>; runways: Set<string> } {
+  return {
+    fixes: changed(loaded.waypoints, after.waypoints, nameKey, isNear),
+    airports: changed(loaded.airports, after.airports, nameKey, isNear),
+    runways: new Set(
+      [...changed(loaded.runways, after.runways, runwayKey, isSame)].map(runwayLabel),
+    ),
   };
-  let best = prior;
-  let least = cost(prior);
-  // every order, `prior` first and the ones nearest to it next: a tie keeps the earlier
-  const walk = (head: number[], rest: number[]) => {
-    if (!rest.length) {
-      const c = cost(head);
-      if (c < least) [best, least] = [head, c];
-      return;
-    }
-    rest.forEach((x, i) => walk([...head, x], [...rest.slice(0, i), ...rest.slice(i + 1)]));
+}
+
+/** Loaded positions (callsigns) that `after` has with other details. */
+export function eseChanged(loaded: EseData, after: EseData): { positions: Set<string> } {
+  return {
+    positions: new Set(
+      [...changed(loaded.positions, after.positions, positionKey, isSame)].map(positionLabel),
+    ),
   };
-  walk([], prior);
-  return best;
 }
 
 /** The STARs that run through one of these fix names, and their airports. */

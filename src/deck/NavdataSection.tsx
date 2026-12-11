@@ -22,10 +22,10 @@ import { storage, storageUsage, KEYS } from "../state/storage";
 import {
   combineSct,
   combineEse,
-  mergeSct,
-  keepOrder,
-  sctAgrees,
-  eseAgrees,
+  sctBuiltOrder,
+  eseBuiltOrder,
+  sctChanged,
+  eseChanged,
   emptySct,
   emptyEse,
   fileList,
@@ -443,13 +443,14 @@ export function NavdataSection({
       return settled(false);
     }
     // Among the files of one load the first one wins a name, a runway, a
-    // position. A picker lists files in an order of its own, so when data is
-    // loaded the order is read from it: the one that leaves the most of what
-    // is loaded as it is (keepOrder) — a package refreshed by REPLACE keeps
-    // the names it won, also when it is in the loaded list as "earlier data"
-    // or comes back under a new file name. Where nothing is at stake, files of
+    // position, and a picker lists files in an order of its own. So files of
     // a loaded name go first, in the order they were loaded, then the others
-    // as picked.
+    // as picked: a package refreshed by REPLACE keeps what it won. That is
+    // all there is to it when the loaded list names every picked file. When
+    // it does not — the loaded data is "earlier data" or pasted text, or a
+    // file comes back under a new name — the order is read from the loaded
+    // lists instead (which file's own entries come first), with this one to
+    // break ties.
     const loadedSct = listOf(navMeta?.sctFiles);
     const loadedEse = listOf(navMeta?.eseFiles);
     const inLoadedOrder = (kind: NavKind, loaded: string[]) => {
@@ -460,21 +461,21 @@ export function NavdataSection({
         .sort((a, b) => at(a.g) - at(b.g) || a.i - b.i)
         .map((x) => x.g);
     };
-    const byData = (l: NavFile[], agrees: () => Map<string, boolean>[]) =>
-      l.length > 1 ? keepOrder(agrees()).map((i) => l[i]) : l;
+    const taken = (l: NavFile[], loaded: string[], built: () => number[]) =>
+      l.length < 2 || l.every((g) => loaded.includes(g.name)) ? l : built().map((i) => l[i]);
     const sct0 = inLoadedOrder("sct", loadedSct);
     const ese0 = inLoadedOrder("ese", loadedEse);
     const sct = sctLoaded
-      ? byData(sct0, () =>
-          sctAgrees(
+      ? taken(sct0, loadedSct, () =>
+          sctBuiltOrder(
             { waypoints, airports, runways },
             sct0.map((g) => g.data),
           ),
         )
       : sct0;
     const ese = eseLoaded
-      ? byData(ese0, () =>
-          eseAgrees(
+      ? taken(ese0, loadedEse, () =>
+          eseBuiltOrder(
             { positions, stars, copx, gates, firBounds: firBounds || {} },
             ese0.map((g) => g.data),
           ),
@@ -538,6 +539,12 @@ export function NavdataSection({
       );
     }
     const notes: string[] = [];
+    // What REPLACE would change of what is loaded now — counted from its plan,
+    // so that what the notes say about it is never a promise.
+    const sctAfter = r.sct ? sctChanged({ waypoints, airports, runways }, r.sct.data) : null;
+    const eseAfter = r.ese
+      ? eseChanged({ positions, stars, copx, gates, firBounds: firBounds || {} }, r.ese.data)
+      : null;
     const shown = (l: string[], n = 6) =>
       `${l.slice(0, n).join(", ")}${l.length > n ? `, and ${l.length - n} more` : ""}`;
     const is = (n: number) => (n === 1 ? "is" : "are");
@@ -584,7 +591,12 @@ export function NavdataSection({
       );
     const rwys = m.sct ? m.sct.stats.runwaysChanged : [];
     const poss = m.ese ? m.ese.stats.positionsChanged : [];
-    if (rwys.length || poss.length)
+    if (rwys.length || poss.length) {
+      const n = rwys.length + poss.length;
+      // of these, the ones a REPLACE would leave with other details than now
+      const k =
+        rwys.filter((x) => sctAfter?.runways.has(x)).length +
+        poss.filter((x) => eseAfter?.positions.has(x)).length;
       notes.push(
         `${[
           rwys.length ? `${plural(rwys.length, "runway")} (${shown(rwys, 3)})` : "",
@@ -593,8 +605,15 @@ export function NavdataSection({
           .filter(Boolean)
           .join(
             " and ",
-          )} ${is(rwys.length + poss.length)} loaded with other details than in the new ${one ? "file" : "files"}: MERGE keeps the loaded ${rwys.length + poss.length === 1 ? "one" : "ones"}.`,
+          )} ${is(n)} loaded with other details than in the new ${one ? "file" : "files"}: MERGE keeps the loaded ${n === 1 ? "one" : "ones"}. ${
+          k === n
+            ? `REPLACE takes the new ${n === 1 ? "one" : "ones"}.`
+            : k === 0
+              ? `REPLACE would leave ${n === 1 ? "it as it is" : "them as they are"} too.`
+              : `After REPLACE, ${k} of them would have other details than now.`
+        }`,
       );
+    }
     // Where the new files disagree among themselves (a REPLACE meets the
     // same) — and, for the ones that are loaded now, whether a REPLACE in the
     // order listed leaves them where they are: counted, not promised.
@@ -605,15 +624,11 @@ export function NavdataSection({
       const lw = upper(waypoints);
       const la = upper(airports);
       const held = among.filter((n) => lw.has(n)).length + aptAmong.filter((n) => la.has(n)).length;
-      // loaded names the REPLACE result has somewhere else
-      const after =
-        held && r.sct ? mergeSct({ waypoints, airports, runways }, r.sct.data).stats : null;
-      const moving = after
-        ? [
-            ...among.filter((n) => after.elsewhere.includes(n)),
-            ...aptAmong.filter((n) => after.airportsElsewhere.includes(n)),
-          ]
-        : [];
+      // of the ones that are loaded, those REPLACE would not leave as they are
+      const moving = [
+        ...among.filter((n) => sctAfter?.fixes.has(n)),
+        ...aptAmong.filter((n) => sctAfter?.airports.has(n)),
+      ];
       const all = held === among.length + aptAmong.length;
       notes.push(
         `${[
@@ -627,9 +642,11 @@ export function NavdataSection({
           !held
             ? ""
             : moving.length
-              ? among.length + aptAmong.length === 1
-                ? " After REPLACE it would not be where it is loaded now."
-                : ` After REPLACE, ${moving.length} of them would not be where ${moving.length === 1 ? "it is" : "they are"} loaded now (${shown(moving)}).`
+              ? `${
+                  among.length + aptAmong.length === 1
+                    ? " After REPLACE it would not be where it is loaded now."
+                    : ` After REPLACE, ${moving.length} of them would not be where ${moving.length === 1 ? "it is" : "they are"} loaded now (${shown(moving)}).`
+                } To choose which file wins a name, REPLACE with that file on its own, then MERGE the others.`
               : all
                 ? ` After REPLACE ${held === 1 ? "it is" : "each of them is"} still where it is loaded now.`
                 : held === 1
