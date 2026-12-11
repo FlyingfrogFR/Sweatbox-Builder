@@ -8,6 +8,38 @@ The app checks this repository for new versions on launch and shows you the
 notes for the release it is offering, so what you read here is what you read
 in the update prompt.
 
+## 7.14.1 — 2026-12-11
+
+- **PREVIEW leaves ground traffic on the ground.** Aircraft that GROUND puts
+  on the field no longer fly off from their stand at their start time. Each
+  one appears at its start time as a small square where it stands, and stays
+  there; click it to read it under SELECTED. The counter at the bottom right
+  now reads, for example, "1 flying · 7 on ground", and the strip above the
+  slider counts only the aircraft that fly.
+  - An aircraft is on the ground when it starts at the field's elevation, or
+    up to 100 ft above it: the AIRPORT ALTITUDE you set in SETUP, or the
+    elevation GROUND parks at on LFLL, LFBO and LFML. A departure that starts
+    higher than that (1200 ft for one you add by hand) flies as before.
+  - **SEPARATION** no longer lists neighbouring stands. An aircraft on the
+    ground is never part of a loss, not even with one that flies over it.
+  - **CHECKS** no longer says anything about the route of an aircraft on the
+    ground: a first route point far from the stand, a point your sector file
+    does not know, "flies straight ahead". Its callsign, flight plan, squawk
+    and pseudo-pilot rows are still listed. With ILS lines, "EuroScope may
+    treat it as on the ground" is behind **NOTES** for these aircraft; it is
+    still a warning for an aircraft that starts in the air less than 1000 ft
+    above the field.
+  - New warning: GROUND parks at the field's own elevation but does not set
+    AIRPORT ALTITUDE in SETUP for you. When that is still 0, or more than
+    100 ft too low, CHECKS says so once and gives the value to enter.
+  - A session with nothing but ground traffic opens framed on the apron, and
+    the mouse wheel zooms in far enough to tell two stands apart.
+  - Limits: PREVIEW does not push back, taxi or take off. An aircraft on the
+    ground stays where it starts until the end of the replay, and the route
+    it flies after take-off is neither replayed nor checked. This replaces
+    the 7.14.0 note that told you to ignore the SEPARATION rows and the route
+    CHECKS in a ground session.
+
 ## 7.14.0 — 2026-12-11
 
 - **PREVIEW: watch the scenario fly before you ship it.** A new **PREVIEW**
