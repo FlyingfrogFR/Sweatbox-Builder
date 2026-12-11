@@ -183,6 +183,9 @@ export const KEYS = {
   updateSkip: "sb:updateskip",
   ghToken: "sb:ghtoken",
   poolShare: "sb:poolshare",
+  // PREVIEW's MAPS menu: per map unit, the maps switched on or off against
+  // their default (7.15.0).
+  previewMaps: "sb:previewmaps",
 };
 
 // Persist a value to localStorage and (optionally) mirror to a side effect.

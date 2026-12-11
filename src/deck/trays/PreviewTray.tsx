@@ -6,6 +6,7 @@
 //
 // FULL gives the tray the whole window. SEP measures between two aircraft:
 // the distance now and the closest they get from now on (src/sim/measure.ts).
+// MAPS switches the maps of the unit on and off; the choice is kept per unit.
 //
 // Read-only: the tray never changes the scenario or the navdata. It is Stage
 // 1 — a tester, not a simulator the trainee controls. Drawing is ported from
@@ -18,6 +19,7 @@ import { navFromDeck } from "../../sim/navFromDeck";
 import { checks, splitUnresolved } from "../../sim/checks";
 import * as M from "../../sim/cofrance";
 import * as MS from "../../sim/measure";
+import { storage, KEYS } from "../../state/storage";
 
 const D2R = Math.PI / 180;
 const SPEEDS = [1, 2, 4, 8, 16];
@@ -224,10 +226,44 @@ export function PreviewTray({
     };
   }, [open, layers]);
   const rules = useMemo(() => M.collectRules(layers), [layers, layersReady]); // eslint-disable-line react-hooks/exhaustive-deps
-  const feats = useMemo(
-    () => M.buildFeats(layers, new Set(layers.filter((l) => l.on).map((l) => l.path))),
-    [layers, layersReady], // eslint-disable-line react-hooks/exhaustive-deps
+  // MAPS: which maps of the unit are drawn. The default is CoFrance's own;
+  // what the user switches is kept per unit, across sessions.
+  const [mapPicks, setMapPicks] = useState<Record<string, M.LayerPick>>(() =>
+    M.readPicks(storage.get(KEYS.previewMaps)),
   );
+  const mapPicksRef = useRef(mapPicks);
+  const mapPick = unit ? mapPicks[M.unitId(unit)] : undefined;
+  const shown = useMemo(() => M.shownLayers(layers, mapPick), [layers, mapPick]);
+  const feats = useMemo(
+    () => M.buildFeats(layers, shown),
+    [layers, layersReady, shown], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+  /** Switch these maps of the unit (`on` null: back to the default). */
+  const switchMaps = (paths: string[], on: boolean | null) => {
+    if (!unit) return;
+    const id = M.unitId(unit);
+    const all = { ...mapPicksRef.current };
+    const next = on === null ? {} : M.switchLayers(layers, all[id], paths, on);
+    if (Object.keys(next).length) all[id] = next;
+    else delete all[id];
+    mapPicksRef.current = all;
+    setMapPicks(all);
+    if (Object.keys(all).length) storage.set(KEYS.previewMaps, all);
+    else storage.del(KEYS.previewMaps);
+  };
+  const [mapsOpen, setMapsOpen] = useState(false);
+  const mapsBox = useRef<HTMLSpanElement>(null);
+  // The menu closes on a click anywhere else, with the tray, and when the
+  // unit changes under it.
+  useEffect(() => {
+    if (!mapsOpen) return;
+    const away = (e: PointerEvent) => {
+      if (!mapsBox.current?.contains(e.target as Node)) setMapsOpen(false);
+    };
+    window.addEventListener("pointerdown", away, true);
+    return () => window.removeEventListener("pointerdown", away, true);
+  }, [mapsOpen]);
+  useEffect(() => setMapsOpen(false), [open, unit]);
   // Runways in use: inferred from the scenario's ILS lines; the user can override.
   const derivedRw = useMemo(() => M.deriveRunways(rules, sim?.scn.ils || []), [rules, sim]);
   const [rwPick, setRwPick] = useState<M.ActiveRunways | null>(null);
@@ -305,6 +341,7 @@ export function PreviewTray({
     pairs,
     keys,
     byKey,
+    mapsOpen,
   };
   useEffect(() => {
     dirty.current = true;
@@ -1028,15 +1065,16 @@ export function PreviewTray({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
-  // Escape steps back before the deck closes the tray: first a pick left
-  // half-done, then the full window. Ahead of the deck's own listener
+  // Escape steps back before the deck closes the tray: first the MAPS menu,
+  // then a pick left half-done, then the full window. Ahead of the deck's own listener
   // (capture), and never over a dialog or the rail's open menu.
   useEffect(() => {
     if (!open) return;
     const onEsc = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || document.querySelector('[aria-modal="true"], .sr-menu')) return;
       const L = live.current;
-      if (L.meas.first !== null) setMeas((m) => ({ ...m, first: null }));
+      if (L.mapsOpen) setMapsOpen(false);
+      else if (L.meas.first !== null) setMeas((m) => ({ ...m, first: null }));
       else if (L.full) setFull(false);
       else return;
       e.stopImmediatePropagation();
@@ -1121,7 +1159,11 @@ export function PreviewTray({
             </select>
             <span className="relative min-w-0 flex">
               <button
-                onClick={() => rwIcaos.length && setRwOpen((o) => !o)}
+                onClick={() => {
+                  if (!rwIcaos.length) return;
+                  setMapsOpen(false);
+                  setRwOpen((o) => !o);
+                }}
                 disabled={!rwIcaos.length}
                 className="font-mono text-[10.5px] text-tx5 hover:text-tx2 truncate min-w-0 max-w-[300px] text-left"
                 title="Runways in use, from the scenario's ILS lines — click to change"
@@ -1212,6 +1254,113 @@ export function PreviewTray({
                   ? "CoFrance maps unreachable — traffic only"
                   : "Loading CoFrance maps…"}
               </div>
+            )}
+            {/* MAPS, in the scope's corner: there whatever the width of the header */}
+            {layers.length > 0 && (
+              <span
+                ref={mapsBox}
+                className="absolute left-2.5 top-2.5 z-10 flex"
+                data-preview-maps-key
+              >
+                <DeckKey
+                  size="sm"
+                  className="flex-none"
+                  onClick={() => {
+                    setRwOpen(false);
+                    setMapsOpen((o) => !o);
+                  }}
+                  badge={`${shown.size}/${layers.length}`}
+                  title="Maps of this unit: switch on or off what the replay draws"
+                >
+                  MAPS
+                </DeckKey>
+                {mapsOpen && unit && (
+                  <div
+                    className="absolute left-0 top-full mt-1.5 z-10 w-[330px] max-w-[calc(100vw-24px)] bg-panel border border-bd3 rounded-lg p-2.5 flex flex-col gap-1.5 shadow-[0_12px_30px_rgb(0_0_0/0.4)]"
+                    role="group"
+                    aria-label={`Maps of ${unit.label}`}
+                    data-preview-maps
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span className={`${HEAD} truncate min-w-0`} title={unit.label}>
+                        {unit.label}
+                      </span>
+                      <span className="flex-1" />
+                      <DeckKey
+                        size="sm"
+                        className="flex-none"
+                        onClick={() =>
+                          switchMaps(
+                            layers.map((l) => l.path),
+                            true,
+                          )
+                        }
+                        disabled={shown.size === layers.length}
+                        title="Show every map of this unit"
+                      >
+                        ALL
+                      </DeckKey>
+                      <DeckKey
+                        size="sm"
+                        className="flex-none"
+                        onClick={() =>
+                          switchMaps(
+                            layers.map((l) => l.path),
+                            false,
+                          )
+                        }
+                        disabled={!shown.size}
+                        title="Hide every map: traffic only"
+                      >
+                        NONE
+                      </DeckKey>
+                      <DeckKey
+                        size="sm"
+                        className="flex-none"
+                        onClick={() => switchMaps([], null)}
+                        disabled={!mapPick}
+                        title="Back to the maps this unit shows by default"
+                      >
+                        DEFAULT
+                      </DeckKey>
+                    </div>
+                    <div className="flex flex-col max-h-[min(56vh,420px)] overflow-y-auto -mx-1">
+                      {layers.map((l) => {
+                        const on = shown.has(l.path);
+                        // (once the unit's maps have been fetched, one that is not there never came)
+                        const missing = layersReady > 0 && !M.mapFile(l.path);
+                        return (
+                          <button
+                            key={l.path}
+                            role="checkbox"
+                            aria-checked={on}
+                            onClick={() => switchMaps([l.path], !on)}
+                            className="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-inset text-left font-mono text-[11px] leading-snug"
+                            title={
+                              on === l.on ? undefined : `By default ${l.on ? "shown" : "hidden"}`
+                            }
+                            data-map={l.path}
+                          >
+                            <span
+                              className={`w-3 flex-none text-center ${on ? "text-cy-fg" : "text-tx8"}`}
+                            >
+                              {on ? "✓" : "·"}
+                            </span>
+                            <span className={`min-w-0 break-words ${on ? "text-tx2" : "text-tx6"}`}>
+                              {M.layerLabel(l.name)}
+                            </span>
+                            {missing && (
+                              <span className="ml-auto flex-none text-tx8 text-[10px]">
+                                not available
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </span>
             )}
           </div>
           {/* right column */}

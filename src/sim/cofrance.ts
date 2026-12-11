@@ -146,6 +146,60 @@ export function layersFor(u: MapUnit): MapLayer[] {
     })),
   );
 }
+// ---------- the user's choice of maps (PREVIEW's MAPS menu) ----------
+// Each map of a unit can be switched on or off. Only what differs from the
+// default is kept, per unit: a map CoFrance adds later comes up as its default
+// says, and DEFAULT is simply "nothing kept". Runway and sector rules are
+// read from every map of the unit, shown or not (collectRules), so switching
+// a map off never changes which runway-dependent parts of the others show.
+
+/** One unit's choice: map path -> shown, for the maps that are not as by default. */
+export type LayerPick = Record<string, boolean>;
+export const unitId = (u: MapUnit) => `${u.acc}/${u.key}`;
+/** A map's name as the menu shows it. */
+export const layerLabel = (name: string) => name.replace(/_/g, " ");
+
+/** The paths of the maps to draw: the default, unless the user chose otherwise. */
+export function shownLayers(layers: MapLayer[], pick?: LayerPick | null): Set<string> {
+  const on = new Set<string>();
+  for (const l of layers)
+    if (pick && typeof pick[l.path] === "boolean" ? pick[l.path] : l.on) on.add(l.path);
+  return on;
+}
+
+/** The choice after these maps are switched to `on`. Whatever says what the
+ *  default says is dropped, and so is a map the unit does not have (any more). */
+export function switchLayers(
+  layers: MapLayer[],
+  pick: LayerPick | null | undefined,
+  paths: string[],
+  on: boolean,
+): LayerPick {
+  const now = shownLayers(layers, pick);
+  const want = new Set(paths);
+  const next: LayerPick = {};
+  for (const l of layers) {
+    const v = want.has(l.path) ? on : now.has(l.path);
+    if (v !== l.on) next[l.path] = v;
+  }
+  return next;
+}
+
+/** Every unit's choice as read back from storage: unit -> path -> true / false,
+ *  and nothing else (anything can be in there). */
+export function readPicks(raw: unknown): Record<string, LayerPick> {
+  const out: Record<string, LayerPick> = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [u, pick] of Object.entries(raw as Record<string, unknown>)) {
+    if (!pick || typeof pick !== "object" || Array.isArray(pick)) continue;
+    const clean: LayerPick = {};
+    for (const [path, v] of Object.entries(pick as Record<string, unknown>))
+      if (typeof v === "boolean") clean[path] = v;
+    if (Object.keys(clean).length) out[u] = clean;
+  }
+  return out;
+}
+
 export function collectRules(layers: MapLayer[]): MapRules {
   const rw: MapRules["rw"] = {},
     sectors = new Set<string>();
