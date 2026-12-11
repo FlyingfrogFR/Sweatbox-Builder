@@ -495,6 +495,12 @@
   transform: none;
   visibility: visible;
 }
+/* A tray taking the whole window: over the rail, the output pane and the dock
+   (z 60), under dialogs and toasts (z 120 and up). */
+.dk-tray.dk-full {
+  position: fixed;
+  z-index: 70;
+}
 .dk-drawer {
   position: absolute;
   inset: 0;
