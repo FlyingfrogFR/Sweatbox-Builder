@@ -40,6 +40,7 @@ import {
 import { UpdateDialog } from "./UpdateDialog";
 import { StorageDialog, type StorageReason } from "./StorageDialog";
 import { RouteCheckDialog, type RouteAsk } from "./RouteCheckDialog";
+import { NavLoadDialog, type NavAsk } from "./NavLoadDialog";
 import { buildRouteCheckCtx, checkPoolEntry, routeError } from "../core/routeCheck";
 import { checkForUpdate, installUpdate, skipVersion, type UpdateInfo } from "../net/updater";
 import type { ExportSettings } from "../core/exportSettings";
@@ -123,6 +124,8 @@ export default function DeckApp() {
   poolRef.current = pool;
   // ROUTE PROBLEMS: the deck asks before flights with a route error are used.
   const [routeAsk, setRouteAsk] = useState<RouteAsk | null>(null);
+  // NAVDATA ALREADY LOADED: merge the new sector / ESE files in, or replace.
+  const [navAsk, setNavAsk] = useState<NavAsk | null>(null);
   // The pool's route check reads the loaded navdata; the context (and its
   // per-entry cache) is rebuilt only when the navdata changes.
   const routeCtx = useMemo(
@@ -717,6 +720,7 @@ export default function DeckApp() {
       if (
         (e.ctrlKey || e.metaKey) &&
         !routeAsk &&
+        !navAsk &&
         !(e.target as HTMLElement)?.closest?.("input,select,textarea")
       ) {
         if (e.key === "e") {
@@ -836,29 +840,37 @@ export default function DeckApp() {
             airac={navAirac}
             onSetAirac={setNavAirac}
             onApplyNavBundle={applyNavBundle}
-            onParseSctData={(d: any) => {
-              setWaypoints(d.waypoints);
-              setAirports(d.airports);
-              setRunways(d.runways);
-              storage.set(KEYS.waypoints, d.waypoints);
-              storage.set(KEYS.airports, d.airports);
-              storage.set(KEYS.runways, d.runways);
-              const m = { ...navMeta, sctAt: Date.now() };
-              setNavMeta(m);
-              storage.set(KEYS.navMeta, m);
-            }}
-            onParseEseData={(d: any) => {
-              setPositions(d.positions);
-              setStarsState(d.stars || []);
-              setCopx(d.copx || []);
-              setFirBounds(d.firBounds || {});
-              setGates(d.gates || []);
-              storage.set(KEYS.positions, d.positions);
-              storage.set(KEYS.stars, d.stars || []);
-              storage.set(KEYS.copx, d.copx || []);
-              storage.set(KEYS.firBounds, d.firBounds || {});
-              storage.set(KEYS.gates, d.gates || []);
-              const m = { ...navMeta, eseAt: Date.now() };
+            onAskNav={setNavAsk}
+            onLoadNav={(n: any) => {
+              // One call for both kinds, so one navMeta is written: a package
+              // dropped whole loads its .sct and its .ese in the same breath.
+              const m = { ...navMeta };
+              if (n.sct) {
+                const d = n.sct.data;
+                setWaypoints(d.waypoints);
+                setAirports(d.airports);
+                setRunways(d.runways);
+                storage.set(KEYS.waypoints, d.waypoints);
+                storage.set(KEYS.airports, d.airports);
+                storage.set(KEYS.runways, d.runways);
+                m.sctAt = Date.now();
+                m.sctFiles = n.sct.files || [];
+              }
+              if (n.ese) {
+                const d = n.ese.data;
+                setPositions(d.positions);
+                setStarsState(d.stars || []);
+                setCopx(d.copx || []);
+                setFirBounds(d.firBounds || {});
+                setGates(d.gates || []);
+                storage.set(KEYS.positions, d.positions);
+                storage.set(KEYS.stars, d.stars || []);
+                storage.set(KEYS.copx, d.copx || []);
+                storage.set(KEYS.firBounds, d.firBounds || {});
+                storage.set(KEYS.gates, d.gates || []);
+                m.eseAt = Date.now();
+                m.eseFiles = n.ese.files || [];
+              }
               setNavMeta(m);
               storage.set(KEYS.navMeta, m);
             }}
@@ -869,7 +881,7 @@ export default function DeckApp() {
               storage.del(KEYS.waypoints);
               storage.del(KEYS.airports);
               storage.del(KEYS.runways);
-              const m = { ...navMeta, sctAt: null };
+              const m = { ...navMeta, sctAt: null, sctFiles: [] };
               setNavMeta(m);
               storage.set(KEYS.navMeta, m);
             }}
@@ -884,7 +896,7 @@ export default function DeckApp() {
               storage.del(KEYS.copx);
               storage.del(KEYS.firBounds);
               storage.del(KEYS.gates);
-              const m = { ...navMeta, eseAt: null };
+              const m = { ...navMeta, eseAt: null, eseFiles: [] };
               setNavMeta(m);
               storage.set(KEYS.navMeta, m);
             }}
@@ -1126,6 +1138,7 @@ export default function DeckApp() {
         />
       )}
       {routeAsk && <RouteCheckDialog ask={routeAsk} onClose={() => setRouteAsk(null)} />}
+      {navAsk && <NavLoadDialog ask={navAsk} onClose={() => setNavAsk(null)} />}
       <Toasts toasts={toasts} />
     </div>
   );

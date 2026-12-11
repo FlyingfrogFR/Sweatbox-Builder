@@ -51,8 +51,8 @@ export function SetupTray(props: any) {
           navMeta={props.navMeta}
           airac={props.airac}
           onSetAirac={props.onSetAirac}
-          onParseSct={props.onParseSctData}
-          onParseEse={props.onParseEseData}
+          onLoadNav={props.onLoadNav}
+          onAskNav={props.onAskNav}
           onResetSct={props.onResetSct}
           onResetEse={props.onResetEse}
           onImportBundle={props.onApplyNavBundle}

@@ -5,6 +5,11 @@
 // surface changed. This is the one place with more than one import button
 // (sector file, ESE file, RampAgent, navdata bundle), so each says exactly
 // what it takes.
+//
+// 7.15.0 — the sector and ESE cards take several files, and files can be
+// combined: when data of that kind is already loaded the deck asks MERGE or
+// REPLACE (NavLoadDialog) instead of replacing without a word. The combining
+// itself is state/navMerge.ts.
 import { useState, useEffect, useMemo, useRef } from "react";
 import { Icon } from "../ui/Icon";
 import { DeckKey, HoldKey, Latch } from "./ui";
@@ -13,8 +18,46 @@ import { parseESE } from "../parsers/ese";
 import { parseRampAgent } from "../core/ramp";
 import { downloadJsonBundle, readJsonFile, readTextFile } from "../io/bundles";
 import { wrongKindMessage } from "../state/bundleKind";
+import { storage, storageUsage, KEYS } from "../state/storage";
+import {
+  combineSct,
+  combineEse,
+  emptySct,
+  emptyEse,
+  fileList,
+  namedFirst,
+  storedChars,
+  type SctData,
+  type EseData,
+} from "../state/navMerge";
+import type { NavAsk } from "./NavLoadDialog";
 
 type Explorer = "waypoints" | "gates" | "stars" | "ramp";
+
+type NavKind = "sct" | "ese";
+interface NavFile {
+  kind: NavKind;
+  name: string;
+  data: any;
+}
+const PASTED = "pasted text";
+const SCT_KEYS = [KEYS.waypoints, KEYS.airports, KEYS.runways];
+const ESE_KEYS = [KEYS.positions, KEYS.stars, KEYS.copx, KEYS.gates, KEYS.firBounds];
+// What the app's storage takes — the "roughly 5 MB" of StorageDialog, in characters.
+const STORAGE_CHARS = 5 * 1024 * 1024;
+// Toasts take HTML; a file name is not ours.
+const esc = (s: string) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
+const sctHolds = (d: SctData) =>
+  `${d.waypoints.length} waypoints · ${d.airports.length} airports · ${d.runways.length} runways`;
+const eseHolds = (d: EseData) =>
+  `${d.positions.length} positions · ${d.stars.length} STARs · ${d.copx.length} COPX · ${d.gates.length} gates`;
+const eseEmpty = (d: EseData) =>
+  !d.positions.length &&
+  !d.stars.length &&
+  !d.copx.length &&
+  !d.gates.length &&
+  !Object.keys(d.firBounds || {}).length;
 
 const fmtTs = (ts: number) =>
   ts
@@ -45,6 +88,7 @@ function SourceCard({
   loaded,
   summary,
   parsedAt,
+  files,
   onFile,
   onPaste,
   onClear,
@@ -114,6 +158,11 @@ function SourceCard({
             <span className="flex items-baseline gap-2 flex-wrap">
               <span className="font-mono text-gn-fg">{summary}</span>
               {parsedAt && <span className="text-tx8">· parsed {parsedAt}</span>}
+              {files && (
+                <span className="text-tx8 break-all" data-nav-files>
+                  · from {files}
+                </span>
+              )}
             </span>
           ) : (
             <span className="text-tx7">{hint}</span>
@@ -174,8 +223,8 @@ export function NavdataSection({
   navMeta,
   airac,
   onSetAirac,
-  onParseSct,
-  onParseEse,
+  onLoadNav,
+  onAskNav,
   onResetSct,
   onResetEse,
   onImportBundle,
@@ -223,37 +272,255 @@ export function NavdataSection({
   }, [explorer, f, waypoints, gates, stars, rampAirports]);
 
   // ---------- loaders ----------
-  async function loadSector(files: File[]) {
-    const file = files[0];
-    try {
-      const text = await readTextFile(file);
-      if (!text.trim()) return toast(`${file.name} is empty`, "warn");
-      const r = parseSectorFile(text);
-      if (!r.waypoints.length && !r.airports.length && !r.runways.length)
-        return toast(`Parsed ${file.name} but found nothing — is it a valid .sct?`, "warn");
-      onParseSct(r);
-      toast(
-        `<b>${file.name}</b> — ${r.waypoints.length} waypoints · ${r.airports.length} airports · ${r.runways.length} runways`,
-        "ok",
-      );
-    } catch (err: any) {
-      toast(`Failed to parse ${file.name}: ${err.message || err}`, "err");
-    }
+  const sctLoaded = waypoints.length > 0 || airports.length > 0 || runways.length > 0;
+  const eseLoaded =
+    positions.length > 0 ||
+    stars.length > 0 ||
+    copx.length > 0 ||
+    gates.length > 0 ||
+    Object.keys(firBounds || {}).length > 0;
+
+  /** What MERGE or REPLACE would make of these files: nothing is stored here. */
+  function planNav(mode: "merge" | "replace", sct: NavFile[], ese: NavFile[]) {
+    const keep = mode === "merge";
+    return {
+      sct: sct.length
+        ? combineSct(
+            keep ? { waypoints, airports, runways } : emptySct(),
+            sct.map((g) => g.data),
+          )
+        : null,
+      ese: ese.length
+        ? combineEse(
+            keep ? { positions, stars, copx, gates, firBounds: firBounds || {} } : emptyEse(),
+            ese.map((g) => g.data),
+          )
+        : null,
+    };
   }
-  async function loadEse(files: File[]) {
-    const file = files[0];
-    try {
-      const text = await readTextFile(file);
-      if (!text.trim()) return toast(`${file.name} is empty`, "warn");
-      const r = parseESE(text);
-      onParseEse(r);
+  function applyNav(
+    mode: "merge" | "replace",
+    sct: NavFile[],
+    ese: NavFile[],
+    left: string[],
+    plan = planNav(mode, sct, ese),
+  ) {
+    // "Merged" only where there was something to merge into.
+    const intoSct = mode === "merge" && sctLoaded;
+    const intoEse = mode === "merge" && eseLoaded;
+    onLoadNav({
+      sct: plan.sct && {
+        data: plan.sct.data,
+        files: fileList(
+          navMeta?.sctFiles,
+          sct.map((g) => g.name),
+          intoSct,
+        ),
+      },
+      ese: plan.ese && {
+        data: plan.ese.data,
+        files: fileList(
+          navMeta?.eseFiles,
+          ese.map((g) => g.name),
+          intoEse,
+        ),
+      },
+    });
+    const names = (l: NavFile[]) => `<b>${esc(l.map((g) => g.name).join(" + "))}</b>`;
+    if (plan.sct) {
+      const st = plan.sct.stats;
+      const clash = st.elsewhere.length
+        ? ` · ${plural(st.elsewhere.length, "fix name")} at another place: the ${intoSct ? "loaded" : "first file's"} fix stays`
+        : "";
       toast(
-        `<b>${file.name}</b> — ${r.positions.length} positions · ${r.stars.length} STARs · ${r.copx.length} COPX · ${r.gates.length} gates`,
+        intoSct
+          ? `${names(sct)} merged — +${st.waypoints.added} waypoints · +${st.airports.added} airports · +${st.runways.added} runways${clash}`
+          : `${names(sct)} — ${sctHolds(plan.sct.data)}${clash}`,
         "ok",
       );
-    } catch (err: any) {
-      toast(`Failed to parse ${file.name}: ${err.message || err}`, "err");
     }
+    if (plan.ese) {
+      const st = plan.ese.stats;
+      toast(
+        intoEse
+          ? `${names(ese)} merged — +${st.positions.added} positions · +${st.stars.added} STARs · +${st.copx.added} COPX · +${st.gates.added} gates`
+          : `${names(ese)} — ${eseHolds(plan.ese.data)}`,
+        "ok",
+      );
+    }
+    if (left.length) toast(`Left out: ${esc(left.join(" · "))}`, "warn");
+  }
+
+  /** Read what was dropped, picked or pasted on a card, then load it — asking
+   *  first when data of that kind is already loaded. A file goes by its
+   *  extension when it is .sct or .ese (a whole package dropped on either card
+   *  sorts itself out) and by the card it landed on otherwise. */
+  async function loadNav(card: NavKind, files: File[], pasted?: string) {
+    const sources =
+      pasted !== undefined
+        ? [{ name: PASTED, text: async () => pasted }]
+        : files.map((f) => ({ name: f.name, text: () => readTextFile(f) }));
+    const got: NavFile[] = [];
+    const left: string[] = [];
+    for (const src of sources) {
+      const kind: NavKind = /\.ese$/i.test(src.name)
+        ? "ese"
+        : /\.sct$/i.test(src.name)
+          ? "sct"
+          : card;
+      try {
+        const text = await src.text();
+        if (!text.trim()) {
+          left.push(`${src.name} is empty`);
+          continue;
+        }
+        if (kind === "sct") {
+          const r = parseSectorFile(text);
+          if (!r.waypoints.length && !r.airports.length && !r.runways.length) {
+            left.push(`${src.name}: nothing found — is it a valid .sct?`);
+            continue;
+          }
+          got.push({ kind, name: src.name, data: r });
+        } else {
+          const r = parseESE(text);
+          if (eseEmpty(r)) {
+            left.push(`${src.name}: nothing found — is it a valid .ese?`);
+            continue;
+          }
+          got.push({ kind, name: src.name, data: r });
+        }
+      } catch (err: any) {
+        left.push(`${src.name} could not be read (${err?.message || err})`);
+      }
+    }
+    if (!got.length) return toast(esc(left.join(" · ")) || "Nothing to load", "warn");
+    const sct = got.filter((g) => g.kind === "sct");
+    const ese = got.filter((g) => g.kind === "ese");
+    const inWay = [sct.length && sctLoaded ? "Sector" : "", ese.length && eseLoaded ? "ESE" : ""]
+      .filter(Boolean)
+      .join(" and ");
+    // Nothing of that kind loaded: there is nothing to ask.
+    if (!inWay) return applyNav("replace", sct, ese, left);
+
+    const m = planNav("merge", sct, ese);
+    const r = planNav("replace", sct, ese);
+    const rows: NavAsk["rows"] = [];
+    if (m.sct && r.sct) {
+      const a = m.sct.stats,
+        b = r.sct.stats;
+      rows.push(
+        {
+          label: "WAYPOINTS",
+          now: waypoints.length,
+          merge: a.waypoints.total,
+          replace: b.waypoints.total,
+        },
+        {
+          label: "AIRPORTS",
+          now: airports.length,
+          merge: a.airports.total,
+          replace: b.airports.total,
+        },
+        {
+          label: "RUNWAYS",
+          now: runways.length,
+          merge: a.runways.total,
+          replace: b.runways.total,
+        },
+      );
+    }
+    if (m.ese && r.ese) {
+      const a = m.ese.stats,
+        b = r.ese.stats;
+      rows.push(
+        {
+          label: "POSITIONS",
+          now: positions.length,
+          merge: a.positions.total,
+          replace: b.positions.total,
+        },
+        { label: "STARS", now: stars.length, merge: a.stars.total, replace: b.stars.total },
+        { label: "COPX", now: copx.length, merge: a.copx.total, replace: b.copx.total },
+        { label: "GATES", now: gates.length, merge: a.gates.total, replace: b.gates.total },
+        {
+          label: "FIR OUTLINES",
+          now: a.firs.before,
+          merge: a.firs.total,
+          replace: b.firs.total,
+        },
+      );
+    }
+    const notes: string[] = [];
+    const shown = (l: string[], n = 6) =>
+      `${l.slice(0, n).join(", ")}${l.length > n ? `, and ${l.length - n} more` : ""}`;
+    const clash = m.sct ? namedFirst(m.sct.stats.elsewhere) : [];
+    if (clash.length)
+      notes.push(
+        `${plural(clash.length, "fix name")} ${clash.length === 1 ? "is" : "are"} at another place in the new ${sct.length === 1 ? "file" : "files"} (${shown(clash)}). MERGE keeps the loaded fix — the rule inside one sector file too, where procedure points such as 20LOC repeat from airport to airport.`,
+      );
+    const aptClash = m.sct ? m.sct.stats.airportsElsewhere : [];
+    if (aptClash.length)
+      notes.push(
+        `${plural(aptClash.length, "airport")} ${aptClash.length === 1 ? "is" : "are"} at another place in the new ${sct.length === 1 ? "file" : "files"} (${shown(aptClash)}): MERGE keeps the loaded one.`,
+      );
+    const joined = m.ese ? m.ese.stats.firs.joined : [];
+    if (joined.length)
+      notes.push(
+        `${shown(joined, 8)} ${joined.length === 1 ? "is" : "are"} outlined in both. MERGE keeps both outlines: a point is inside the FIR when either file puts it inside.`,
+      );
+    // A file of a name that is already loaded is most likely a newer copy.
+    const loadedNames = new Set<string>([
+      ...(navMeta?.sctFiles || []),
+      ...(navMeta?.eseFiles || []),
+    ]);
+    const again = got
+      .filter((g) => g.name !== PASTED && loadedNames.has(g.name))
+      .map((g) => g.name);
+    const nothingNew =
+      rows.every((x) => x.merge === x.now) &&
+      !joined.length &&
+      (!m.ese || JSON.stringify(m.ese.data.firBounds) === JSON.stringify(firBounds || {}));
+    if (nothingNew)
+      notes.push(
+        `Everything in ${got.length === 1 ? "this file" : "these files"} is already loaded: MERGE would change nothing.`,
+      );
+    else if (again.length)
+      notes.push(
+        `${shown(again, 4)} ${again.length === 1 ? "is" : "are"} in the loaded list already. MERGE adds what this copy has new and keeps everything of the old one, withdrawn fixes included. To refresh a package, pick every file you want loaded together and REPLACE.`,
+      );
+
+    // Will it fit? The stored size is known exactly; the room is the webview's.
+    const usage = storageUsage();
+    const stored = (ks: string[]) => ks.reduce((n, k) => n + (storage.raw(k) || "").length, 0);
+    const sizeOf = (d: object) => Object.values(d).reduce((n: number, v) => n + storedChars(v), 0);
+    const after = (p: ReturnType<typeof planNav>) =>
+      usage.total +
+      (p.sct ? sizeOf(p.sct.data) - stored(SCT_KEYS) : 0) +
+      (p.ese ? sizeOf(p.ese.data) - stored(ESE_KEYS) : 0);
+    const kb = (n: number) => Math.round(n / 1024);
+    const am = after(m),
+      ar = after(r);
+    const caution =
+      am <= STORAGE_CHARS || nothingNew
+        ? undefined
+        : ar > STORAGE_CHARS
+          ? `Either way the app would hold more than the roughly 5 MB its storage takes (about ${kb(am)} KB after MERGE, ${kb(ar)} KB after REPLACE): STORAGE FULL would follow. Free space first — scenarios you no longer need, REWIND history.`
+          : `After MERGE the app would hold about ${kb(am)} KB, more than the roughly 5 MB its storage takes: STORAGE FULL would follow and the navdata would not be kept whole. REPLACE fits (about ${kb(ar)} KB), or free space first.`;
+
+    onAskNav({
+      what: `${inWay} data`,
+      files: got.map((g) => ({
+        name: g.name,
+        holds: g.kind === "sct" ? sctHolds(g.data) : eseHolds(g.data),
+      })),
+      rows,
+      notes,
+      left,
+      caution,
+      nothingNew,
+      onMerge: () => applyNav("merge", sct, ese, left, m),
+      onReplace: () => applyNav("replace", sct, ese, left, r),
+    } satisfies NavAsk);
   }
   async function loadRamp(files: File[]) {
     let airportCount = 0,
@@ -371,35 +638,31 @@ export function NavdataSection({
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
         <SourceCard
           title="Sector file (.sct)"
-          hint="FIXES · VOR · NDB · AIRPORT · RUNWAY — drop the file here"
+          hint="FIXES · VOR · NDB · AIRPORT · RUNWAY — drop one or several files here"
           accept=".sct,.txt,text/plain"
           loadLabel="LOAD .SCT"
-          loaded={waypoints.length > 0}
+          multiple
+          loaded={sctLoaded}
           summary={`${waypoints.length} wpts · ${airports.length} apt · ${runways.length} rwy`}
           parsedAt={fmtTs(navMeta?.sctAt)}
-          onFile={loadSector}
-          onPaste={(t: string) => {
-            const r = parseSectorFile(t);
-            onParseSct(r);
-            toast(`Parsed — ${r.waypoints.length} waypoints · ${r.airports.length} airports`, "ok");
-          }}
+          files={sctLoaded && (navMeta?.sctFiles || []).join(" + ")}
+          onFile={(f: File[]) => loadNav("sct", f)}
+          onPaste={(t: string) => loadNav("sct", [], t)}
           onClear={onResetSct}
           pastePlaceholder={"[FIXES]\nMOPIL N050.13.53.000 E004.07.49.000"}
         />
         <SourceCard
           title="ESE file (.ese)"
-          hint="POSITIONS · SIDSSTARS · COPX · gates — drop the file here"
+          hint="POSITIONS · SIDSSTARS · COPX · gates — drop one or several files here"
           accept=".ese,.txt,text/plain"
           loadLabel="LOAD .ESE"
-          loaded={positions.length > 0}
+          multiple
+          loaded={eseLoaded}
           summary={`${positions.length} pos · ${stars.length} STARs · ${copx.length} COPX · ${gates.length} gates`}
           parsedAt={fmtTs(navMeta?.eseAt)}
-          onFile={loadEse}
-          onPaste={(t: string) => {
-            const r = parseESE(t);
-            onParseEse(r);
-            toast(`Parsed — ${r.positions.length} positions · ${r.stars.length} STARs`, "ok");
-          }}
+          files={eseLoaded && (navMeta?.eseFiles || []).join(" + ")}
+          onFile={(f: File[]) => loadNav("ese", f)}
+          onPaste={(t: string) => loadNav("ese", [], t)}
           onClear={onResetEse}
           pastePlaceholder={"[POSITIONS]\nLFPG_TWR:..."}
         />
