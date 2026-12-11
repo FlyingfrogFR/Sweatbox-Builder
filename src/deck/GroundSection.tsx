@@ -9,6 +9,8 @@
 // 52px primary lever; clearing ground is a hold-to-confirm key. No alert() and
 // no confirm(): errors become a deck error note, warnings a toast summary plus
 // a persistent notes card.
+//
+// GENERATE also brings the scenario's AIRPORT ALTITUDE along (followsField).
 import { useState, useEffect, useMemo } from "react";
 import { Icon } from "../ui/Icon";
 import { DeckKey, HoldKey, Latch } from "./ui";
@@ -21,6 +23,59 @@ const LABEL = "block text-[9.5px] font-bold tracking-[0.1em] text-tx8 mb-1";
 const HEAD = "text-[10px] font-extrabold tracking-[0.16em] text-tx6";
 const CARD = "bg-panel border border-bd1 rounded-xl p-3.5 flex flex-col gap-3";
 const HINT = "text-[10px] font-mono text-tx7 mt-1";
+
+// ---------- the scenario's airport altitude ----------
+// GROUND parks every aircraft at the field's elevation (core/ground.ts,
+// `alt: elev`); the scenario's AIRPORT ALTITUDE is another number, typed in
+// SETUP and 0 until then. Left apart, a fresh ground session exported
+// AIRPORT_ALT:0.0 with all of its traffic standing 821 ft above it. So
+// GENERATE sets the altitude to the field's elevation in the two cases where
+// the value is not the mentor's own choice for another field:
+// - it was never set (0);
+// - it is the elevation of the ground traffic being replaced: it followed
+//   that field, so it follows the new one.
+// Any other value — an approach session at another airport, a figure from the
+// mentor's own chart — is left as it is. Nothing is overwritten unseen: the
+// FIELD card shows both numbers and a key that aligns them, WILL GENERATE
+// lists the change beforehand, the toast says what GENERATE did, and an
+// altitude it kept that is not the field's stays in the notes.
+
+/** The field (an AIRPORTS entry) of the ground traffic on the board, if any. */
+export function fieldOnBoard(aircraft: any[]): any | null {
+  const g = (aircraft || []).find((a: any) => a.groundMeta && AIRPORTS[a.groundMeta.airport]);
+  return g ? AIRPORTS[g.groundMeta.airport] : null;
+}
+/** Does GENERATE at a field of elevation `elev` set the airport altitude to it?
+ *  `replaced` is the field of the ground traffic it replaces (fieldOnBoard). */
+export function followsField(airportAlt: any, elev: number, replaced?: any): boolean {
+  const cur = +airportAlt || 0;
+  return cur !== elev && (cur === 0 || (!!replaced && cur === replaced.elevation));
+}
+/**
+ * GENERATE without its surface: the scenario with its ground traffic replaced
+ * and its airport altitude brought along, plus what the builder reported.
+ * `alt` says what became of the altitude (`null` when nothing was generated):
+ * what it was, what it is now, the field's elevation, and whether it was set.
+ */
+export function generateGround(scenario: any, gates: any[], pool: any[], rampAgent: any) {
+  const cfg = scenario.groundConfig || defaultGroundConfig();
+  const res = buildGroundAircraft(cfg, gates, pool, rampAgent);
+  if (res.errors.length) return { ...res, scenario, alt: null };
+  const aircraft = scenario.aircraft || [],
+    elev = AIRPORTS[cfg.airport].elevation,
+    was = +scenario.airportAlt || 0,
+    set = followsField(was, elev, fieldOnBoard(aircraft));
+  const others = aircraft.filter((a: any) => !a.groundMeta);
+  return {
+    ...res,
+    scenario: {
+      ...scenario,
+      aircraft: sortByStart([...others, ...res.aircraft]),
+      ...(set ? { airportAlt: elev } : {}),
+    },
+    alt: { was, now: set ? elev : was, elev, set },
+  };
+}
 
 function ErrorNote({ title, items }: any) {
   return (
@@ -95,6 +150,19 @@ export function GroundSection({ scenario, onChange, gates, pool, rampAgent, ramp
   const aircraft = scenario.aircraft || [];
   const groundCount = aircraft.filter((a: any) => a.groundMeta).length;
 
+  // ---------- airport altitude against the field (see followsField) ----------
+  const airportAlt = +scenario.airportAlt || 0;
+  const boardApt = fieldOnBoard(aircraft);
+  const willSetAlt = followsField(airportAlt, apt.elevation, boardApt);
+  // The caution is about the traffic that stands on the board; with none
+  // there, about the traffic GENERATE would park while keeping the altitude.
+  const altRef = boardApt || apt;
+  const altApart = airportAlt !== altRef.elevation && (!!boardApt || !willSetAlt);
+  function alignAlt() {
+    onChange({ ...scenario, airportAlt: altRef.elevation });
+    toast(`AIRPORT ALTITUDE set to <b class="font-mono">${altRef.elevation}</b> ft`, "ok");
+  }
+
   const poolDeps = (pool || []).filter((p: any) => p.origin === apt.icao && p.route).length;
   const poolArrs = (pool || []).filter((p: any) => p.dest === apt.icao && p.route).length;
 
@@ -147,20 +215,32 @@ export function GroundSection({ scenario, onChange, gates, pool, rampAgent, ramp
 
   // ---------- generate / clear ----------
   function generate() {
-    const { aircraft: built, warnings, errors: errs } = buildGroundAircraft(cfg, gates, pool, rampAgent);
-    if (errs.length) {
+    const res = generateGround(scenario, gates, pool, rampAgent);
+    const { aircraft: built, errors: errs, alt } = res;
+    if (errs.length || !alt) {
       setErrors(errs);
       setNotes(null);
       toast("Ground generation failed — see the errors above", "err");
       return;
     }
     setErrors([]);
-    const others = aircraft.filter((a: any) => !a.groundMeta);
-    const merged = sortByStart([...others, ...built]);
-    onChange({ ...scenario, aircraft: merged });
+    // An altitude GENERATE kept that is not this field's goes with the notes.
+    const warnings =
+      alt.now === alt.elev
+        ? res.warnings
+        : [
+            ...res.warnings,
+            `⚠ AIRPORT ALTITUDE stays ${alt.now} ft; the ${apt.icao} traffic stands at ${alt.elev} ft. SET ${alt.elev} FT under FIELD aligns it.`,
+          ];
+    onChange(res.scenario);
     setNotes({ count: built.length, warnings });
     toast(
       `<b class="font-mono">${built.length}</b> ground aircraft at <b class="font-mono">${apt.icao}</b>` +
+        (alt.set
+          ? ` · AIRPORT ALTITUDE set to <b class="font-mono">${alt.elev}</b> ft`
+          : alt.now !== alt.elev
+            ? ` · AIRPORT ALTITUDE stays <b class="font-mono">${alt.now}</b> ft`
+            : "") +
         (warnings.length ? ` · ${warnings.length} note${warnings.length !== 1 ? "s" : ""} below` : ""),
       warnings.length ? "warn" : "ok",
     );
@@ -206,7 +286,19 @@ export function GroundSection({ scenario, onChange, gates, pool, rampAgent, ramp
                   </option>
                 ))}
               </select>
-              <p className={HINT}>elev {apt.elevation} ft</p>
+              <p className={HINT} data-ground-elev>
+                elev {apt.elevation} ft
+                {airportAlt === apt.elevation ? (
+                  <>
+                    {" "}
+                    · <span className="text-gn-fg">✓</span> the scenario's AIRPORT ALTITUDE
+                  </>
+                ) : willSetAlt ? (
+                  " · GENERATE sets AIRPORT ALTITUDE to it"
+                ) : (
+                  ` · AIRPORT ALTITUDE is ${airportAlt} ft`
+                )}
+              </p>
             </div>
             <div>
               <label className={LABEL}>DEPARTURE RUNWAY</label>
@@ -231,6 +323,39 @@ export function GroundSection({ scenario, onChange, gates, pool, rampAgent, ramp
               <p className={HINT}>default {apt.defaultArrRwy}</p>
             </div>
           </div>
+
+          {altApart && (
+            <div
+              className="flex items-center gap-2.5 flex-wrap text-[11px] text-am-fg bg-am-bg border border-am-bd rounded-lg px-3 py-2"
+              data-ground-alt
+            >
+              <span className="flex-none">
+                <Icon name="alert" size={13} />
+              </span>
+              <span>
+                AIRPORT ALTITUDE is <span className="font-mono">{airportAlt}</span> ft in SETUP ·{" "}
+                {boardApt ? (
+                  <>
+                    the <span className="font-mono">{altRef.icao}</span> traffic on the board stands at{" "}
+                  </>
+                ) : (
+                  <>
+                    <span className="font-mono">{altRef.icao}</span> traffic will stand at{" "}
+                  </>
+                )}
+                <span className="font-mono">{altRef.elevation}</span> ft
+                {!boardApt && " · GENERATE keeps your value"}
+              </span>
+              <span className="flex-1" />
+              <DeckKey
+                size="sm"
+                onClick={alignAlt}
+                title={`Set the scenario's AIRPORT ALTITUDE (SETUP → SCENARIO) to ${altRef.elevation} ft, the elevation ${altRef.icao} ground traffic stands at`}
+              >
+                SET {altRef.elevation} FT
+              </DeckKey>
+            </div>
+          )}
         </div>
 
         {/* ============ STAND SOURCE ============ */}
@@ -423,6 +548,11 @@ export function GroundSection({ scenario, onChange, gates, pool, rampAgent, ramp
           <Line n={vfrCount} tone="am">
             VFR ({vfrCircuit} circuit · {vfrLocal} local to {apt.vfrNearby.slice(0, 2).join("/")})
           </Line>
+          {willSetAlt && planned > 0 && (
+            <Line n={apt.elevation}>
+              ft becomes the scenario's AIRPORT ALTITUDE (now {airportAlt}) — where the traffic stands
+            </Line>
+          )}
           {standCtx.source === "rampagent" && (
             <div className="mt-1 flex items-center gap-1.5 text-[11px] text-gn-fg">
               <Icon name="check" size={12} />

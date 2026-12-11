@@ -85,11 +85,13 @@ describe("the ground fixture — aircraft parked at field elevation are not flow
 });
 
 describe("SETUP's airport altitude and GROUND's elevation are two numbers", () => {
-  // What a slot whose AIRPORT ALTITUDE was never set exports: GROUND still
-  // parks at the field's own elevation.
+  // A slot whose AIRPORT ALTITUDE does not follow its ground traffic: one
+  // generated before GENERATE set it (tests/ground-altitude.test.ts), or one
+  // whose altitude was put back to 0 since. GROUND parks at the field's own
+  // elevation either way.
   const UNSET = GROUND.replace("AIRPORT_ALT:499.0", "AIRPORT_ALT:0.0");
 
-  it("the deck really writes that: GROUND parks at its own elevation, AIRPORT_ALT stays SETUP's", () => {
+  it("the builder and the serializer keep them apart: GROUND's elevation, the scenario's AIRPORT_ALT", () => {
     const cfg = { ...defaultGroundConfig(), airport: "LFBO", depRwy: "14R", arrRwy: "14L" };
     const { aircraft } = buildGroundAircraft(cfg, [], [], {});
     expect(aircraft.length).toBeGreaterThan(0);

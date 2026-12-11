@@ -103,9 +103,11 @@ function forDeck(row: any, scn: any, routes: any[]): any | null {
 // - AIRPORT_ALT, the scenario's own, wherever the aircraft is.
 // - The elevation GROUND parks at, for an aircraft within 5 NM of the field
 //   it leaves from or lands at (measured from the field's first stand in
-//   GROUND's table). SETUP's altitude and GROUND's are not linked: a slot
-//   whose AIRPORT ALTITUDE was never set exports AIRPORT_ALT:0.0 with its
-//   traffic parked at 821 ft, and that traffic is no less parked. The
+//   GROUND's table). SETUP's altitude and GROUND's are two numbers. GENERATE
+//   brings the first to the second only when it was never set (GroundSection,
+//   followsField), so they still differ in a slot generated before that, one
+//   set for another field, or one edited since — AIRPORT_ALT:0.0 with the
+//   traffic parked at 821 ft — and that traffic is no less parked. The
 //   mismatch is reported once per field (fieldRows) instead of being flown.
 export const ON_FIELD_FT = 100;
 const FIELD_NM = 5;
