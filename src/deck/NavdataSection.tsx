@@ -22,8 +22,8 @@ import { storage, storageUsage, KEYS } from "../state/storage";
 import {
   combineSct,
   combineEse,
-  sctBuiltOrder,
-  eseBuiltOrder,
+  sctTakeOrder,
+  eseTakeOrder,
   sctChanged,
   eseChanged,
   emptySct,
@@ -443,43 +443,26 @@ export function NavdataSection({
       return settled(false);
     }
     // Among the files of one load the first one wins a name, a runway, a
-    // position, and a picker lists files in an order of its own. So files of
-    // a loaded name go first, in the order they were loaded, then the others
-    // as picked: a package refreshed by REPLACE keeps what it won. That is
-    // all there is to it when the loaded list names every picked file. When
-    // it does not — the loaded data is "earlier data" or pasted text, or a
-    // file comes back under a new name — the order is read from the loaded
-    // lists instead (which file's own entries come first), with this one to
-    // break ties.
+    // position, and a picker lists files in an order of its own. With data
+    // loaded, the files are taken in the order they were loaded in: by the
+    // loaded file list where it names them, and where it has an entry it
+    // cannot name ("earlier data", pasted text, another file name) by what
+    // the loaded lists show (navMerge: the order to take a batch in). Files
+    // that are new follow as picked. With nothing loaded: as picked.
     const loadedSct = listOf(navMeta?.sctFiles);
     const loadedEse = listOf(navMeta?.eseFiles);
-    const inLoadedOrder = (kind: NavKind, loaded: string[]) => {
-      const at = (g: NavFile) => (loaded.includes(g.name) ? loaded.indexOf(g.name) : loaded.length);
-      return got
-        .filter((g) => g.kind === kind)
-        .map((g, i) => ({ g, i }))
-        .sort((a, b) => at(a.g) - at(b.g) || a.i - b.i)
-        .map((x) => x.g);
-    };
-    const taken = (l: NavFile[], loaded: string[], built: () => number[]) =>
-      l.length < 2 || l.every((g) => loaded.includes(g.name)) ? l : built().map((i) => l[i]);
-    const sct0 = inLoadedOrder("sct", loadedSct);
-    const ese0 = inLoadedOrder("ese", loadedEse);
+    const of = (kind: NavKind) => got.filter((g) => g.kind === kind);
+    const sct0 = of("sct");
+    const ese0 = of("ese");
     const sct = sctLoaded
-      ? taken(sct0, loadedSct, () =>
-          sctBuiltOrder(
-            { waypoints, airports, runways },
-            sct0.map((g) => g.data),
-          ),
-        )
+      ? sctTakeOrder({ waypoints, airports, runways }, loadedSct, sct0).map((i) => sct0[i])
       : sct0;
     const ese = eseLoaded
-      ? taken(ese0, loadedEse, () =>
-          eseBuiltOrder(
-            { positions, stars, copx, gates, firBounds: firBounds || {} },
-            ese0.map((g) => g.data),
-          ),
-        )
+      ? eseTakeOrder(
+          { positions, stars, copx, gates, firBounds: firBounds || {} },
+          loadedEse,
+          ese0,
+        ).map((i) => ese0[i])
       : ese0;
     const inWay = [sct.length && sctLoaded ? "Sector" : "", ese.length && eseLoaded ? "ESE" : ""]
       .filter(Boolean)

@@ -102,11 +102,11 @@ export default function DeckApp() {
     result: string;
   } | null>(null);
   const storageAlertRef = useRef(false);
-  // Every key whose last write was refused and that has not been stored
-  // since (LATER does not empty it; sb:meta stays in it for as long as a kind
-  // of navdata is unsaved). FREE SPACE retries the ones it has a source for —
-  // the pool, the navdata — and metaToStore reads it to know which kind of
-  // navdata is in memory only.
+  // Keys whose write was refused. A navdata key leaves it when it is stored
+  // or cleared (sb:meta once no list is pending); any other key stays until a
+  // FREE SPACE has stored everything; LATER does not empty it. FREE SPACE
+  // retries the ones it has a source for — the pool, the navdata — and
+  // metaToStore reads it to know which kind of navdata is in memory only.
   const refusedKeys = useRef<Set<string>>(new Set());
   // LATER buys a minute: the 2 s autosave would otherwise reopen the dialog
   // on the very next keystroke.
@@ -368,6 +368,14 @@ export default function DeckApp() {
       set(v);
       if (storage.set(k, v)) refusedKeys.current.delete(k);
     };
+    // The lists below go in one by one. Until the bundle's own sb:meta is
+    // stored after them, the mark of the ESE data they replace must not stand
+    // over them (this write only makes the value shorter: it cannot be refused).
+    const stood = storage.get(KEYS.navMeta);
+    if (stood && typeof stood === "object" && "eseGen" in stood) {
+      const { eseGen: _mark, ...rest } = stood;
+      storage.set(KEYS.navMeta, rest);
+    }
     put(KEYS.waypoints, b.waypoints || [], setWaypoints);
     put(KEYS.airports, b.airports || [], setAirports);
     put(KEYS.positions, b.positions || [], setPositions);
