@@ -1,5 +1,7 @@
 // checks.ts — what the PREVIEW tray lists under CHECKS: the engine's lint,
-// with one adjustment for real en-route sessions.
+// with one adjustment for real en-route sessions. It also holds the tray's
+// rule for which aircraft start on the ground (grounded), since that rule
+// decides what CHECKS says about them.
 //
 // A filed route runs on long after the flight has left the sector package
 // (Italy, the ocean, a US arrival), and the engine reports each of those
@@ -29,8 +31,14 @@
 //   route, or away from a first point left behind (a sim route not trimmed
 //   to its spawn fix), is still reported.
 //
+// And nothing is said about the route of an aircraft that starts on the field
+// (grounded(), below): PREVIEW holds it where it stands, so the rows about
+// how it would fly off — and about a route nobody watches it fly — go, and
+// the engine's "may treat it as on the ground" warning becomes a note.
+//
 // The engine is untouched: it stays the line-for-line port of engine.js.
 import { lint, bearing, angDiff, distNM, type Nav } from "./engine";
+import { AIRPORTS } from "../core/ground";
 
 const AT_MINIMUM = /^Spawns 1\.0 NM from /,
   SPAWN_HEADING = /^Spawn heading /;
@@ -71,6 +79,83 @@ function forDeck(row: any, scn: any, routes: any[]): any | null {
   }
   return null;
 }
+
+// ---------- ground traffic ----------
+// The engine has no ground model: flown, an aircraft parked on a stand leaves
+// it at 250 kt at its start time, loses separation with the next stand and
+// collects route warnings. So an aircraft that starts ON THE FIELD is not
+// flown at all — the tray draws it where it starts and gives it no track.
+//
+// The test is the altitude alone, and a narrow one: at or below a field's
+// elevation plus ON_FIELD_FT. Why not something wider:
+// - The tray's own "dep" class (near an ILS line, below 8000 ft) and the
+//   engine's band ("Spawns at … near the field … may treat it as on the
+//   ground", under AIRPORT_ALT + 1000) both hold airborne departures. The
+//   deck starts them low: a hand-made departure defaults to 1200 ft
+//   (emptyAc(true)), 808 ft above LFPG, and a rule's departures start at
+//   their spawn fix at the rule's SPAWN ALT. Either test would freeze them.
+// - What GROUND writes is the elevation itself, to the foot (core/ground.ts,
+//   `alt: elev`). 100 ft takes an elevation typed a little differently in
+//   SETUP and leaves some 700 ft to the lowest departure the deck writes by
+//   default.
+//
+// Two elevations count as "a field's":
+// - AIRPORT_ALT, the scenario's own, wherever the aircraft is.
+// - The elevation GROUND parks at, for an aircraft within 5 NM of the field
+//   it leaves from or lands at (measured from the field's first stand in
+//   GROUND's table). SETUP's altitude and GROUND's are not linked: a slot
+//   whose AIRPORT ALTITUDE was never set exports AIRPORT_ALT:0.0 with its
+//   traffic parked at 821 ft, and that traffic is no less parked. The
+//   mismatch is reported once per field (fieldRows) instead of being flown.
+export const ON_FIELD_FT = 100;
+const FIELD_NM = 5;
+const atOrBelow = (a: any, elev: any) =>
+  elev != null && isFinite(elev) && a.alt <= +elev + ON_FIELD_FT;
+/** The GROUND field (core/ground.ts) this aircraft stands on, if any. */
+function groundField(a: any): any | null {
+  for (const icao of [a.origin, a.dest]) {
+    const apt = icao && AIRPORTS[icao],
+      at = apt && (apt.fallbackStands || [])[0];
+    if (at && atOrBelow(a, apt.elevation) && distNM(a.lat, a.lon, at.lat, at.lon) < FIELD_NM)
+      return apt;
+  }
+  return null;
+}
+/** Per aircraft: does it start on the field? (Why this test: see above.) */
+export function grounded(scn: any): boolean[] {
+  return scn.aircraft.map(
+    (a: any) =>
+      isFinite(a.lat) &&
+      isFinite(a.lon) &&
+      isFinite(a.alt) &&
+      (atOrBelow(a, scn.airportAlt) || !!groundField(a)),
+  );
+}
+/** One warning per GROUND field whose traffic stands above AIRPORT_ALT: the
+ *  file's own row (idx -1), not one per aircraft. */
+function fieldRows(scn: any, held: boolean[]): any[] {
+  const by = new Map<string, number>();
+  scn.aircraft.forEach((a: any, i: number) => {
+    if (!held[i] || atOrBelow(a, scn.airportAlt)) return;
+    const apt = groundField(a);
+    if (apt) by.set(apt.icao, (by.get(apt.icao) || 0) + 1);
+  });
+  const alt =
+    scn.airportAlt != null && isFinite(scn.airportAlt) ? `is ${+scn.airportAlt}` : "is not set";
+  return [...by].map(([icao, n]) => ({
+    level: "warn",
+    idx: -1,
+    cs: "",
+    msg: `${n} aircraft stand${n === 1 ? "s" : ""} on ${icao}, elevation ${AIRPORTS[icao].elevation} ft, but AIRPORT_ALT ${alt}. Set AIRPORT ALTITUDE in SETUP to ${AIRPORTS[icao].elevation}: EuroScope takes the field's elevation from that line.`,
+  }));
+}
+// What the engine still says about the route of an aircraft it was given no
+// route for: both rows are about flying it.
+const NOT_FLOWN = /^(No simulated route|REQALT fix )/;
+const NO_ROUTE = { pts: [], unresolved: [], dupes: [], skipped: [] };
+// "Spawns at 821 ft near the field (elevation 821 ft). EuroScope may treat it
+// as on the ground." (only with ILS lines.)
+const NEAR_FIELD = /^Spawns at /;
 
 /**
  * Split a route's unresolved tokens: `head` are faults, `tail` is the route
@@ -122,14 +207,42 @@ const some = (names: string[]) =>
 
 /** The tray's CHECKS rows: lint, with each route's tail grouped (see above). */
 export function checks(scn: any, nav: Nav | null, routes: any[]) {
-  if (!nav) return lint(scn, nav, routes);
+  // An aircraft on the field: its callsign, position line, flight plan,
+  // squawk and pseudo-pilot rows stay.
+  // - Every row about its route goes — the spawn against the first route
+  //   point (distance, heading, 1 NM), points the sector file does not know,
+  //   airways, long legs, REQALT, "flies straight ahead": PREVIEW does not
+  //   fly that route, and GROUND's own placeholder ("DCT LFBD") is not a
+  //   fault the mentor can act on. lint is handed no route for it (below);
+  //   the two rows it still writes are taken out here.
+  // - "EuroScope may treat it as on the ground" is a note, not a warning:
+  //   the scope already shows it standing, and in a ground session that is
+  //   the intent. For an aircraft that flies here, inside the engine's
+  //   1000 ft band, it stays the warning it was.
+  const held = grounded(scn);
+  const onField = (row: any) => {
+    if (!(row.idx >= 0) || !held[row.idx]) return row;
+    if (NOT_FLOWN.test(row.msg)) return null;
+    return NEAR_FIELD.test(row.msg) ? { ...row, level: "info" } : row;
+  };
+  // lint lists the file's rows, then each aircraft's in turn: the sort keeps
+  // the rows added here with the others of their kind (it is stable).
+  const inOrder = (out: any[]) =>
+    [...out, ...fieldRows(scn, held)].sort((x: any, y: any) => x.idx - y.idx);
+  if (!nav) return inOrder(lint(scn, nav, routes).map(onField).filter(Boolean));
   const tails: any[][] = [];
   const shown = routes.map((r, i) => {
+    if (held[i]) {
+      tails.push([]);
+      return NO_ROUTE;
+    }
     const { head, tail } = splitUnresolved(scn.aircraft[i], r, nav);
     tails.push(tail);
     return { ...r, unresolved: head };
   });
   const out = lint(scn, nav, shown)
+    .map(onField)
+    .filter(Boolean)
     .map((row: any) => forDeck(row, scn, routes))
     .filter(Boolean);
   scn.aircraft.forEach((a: any, i: number) => {
@@ -154,7 +267,5 @@ export function checks(scn: any, nav: Nav | null, routes: any[]) {
         msg: `${n} point${n === 1 ? "" : "s"} after ${pts[pts.length - 1].name} ${n === 1 ? "is" : "are"} not in the sector file${a.dest ? `, on the way to ${a.dest}` : ""}: ${some(names)}.`,
       });
   });
-  // lint lists the file's rows, then each aircraft's in turn: keep an
-  // aircraft's grouped row with its others (the sort is stable).
-  return out.sort((x: any, y: any) => x.idx - y.idx);
+  return inOrder(out);
 }

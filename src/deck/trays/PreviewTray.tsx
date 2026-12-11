@@ -3,6 +3,8 @@
 // would write, flies every aircraft along its $ROUTE on the CoFrance-v2 radar
 // background, lists the scenario's faults and the separation losses that
 // happen if nobody intervenes, and scrubs time with one slider at ×1–×16.
+// Aircraft that start on the field are not flown: they stand where they start
+// (the rule is grounded() in sim/checks.ts).
 //
 // Read-only: the tray never changes the scenario or the navdata. It is Stage
 // 1 — a tester, not a simulator the trainee controls. Drawing is ported from
@@ -12,11 +14,14 @@ import { Tray } from "../Tray";
 import { DeckKey, Latch } from "../ui";
 import * as E from "../../sim/engine";
 import { navFromDeck } from "../../sim/navFromDeck";
-import { checks, splitUnresolved } from "../../sim/checks";
+import { checks, grounded, splitUnresolved } from "../../sim/checks";
 import * as M from "../../sim/cofrance";
 
 const D2R = Math.PI / 180;
 const SPEEDS = [1, 2, 4, 8, 16];
+// The closest the wheel zooms: 15 is about half a mile across, enough to tell
+// two stands apart.
+const MAX_ZOOM = 15;
 // Scope colours: CoFrance's, not the deck's.
 const COL: Record<string, string> = {
   arr: "#63BBD9",
@@ -47,20 +52,31 @@ interface Sim {
   issues: any[];
   /** Per aircraft: unresolved route points that are faults, and the tail beyond the file. */
   splits: { head: any[]; tail: any[] }[];
+  /** Per aircraft: it starts on the field and stands there (no track). */
+  parked: boolean[];
   T: number;
   noNav: boolean;
 }
-function computeSim(output: string, nav: E.Nav | null): Sim {
+// The replay runs on this long after the last aircraft on the field appears,
+// so that it is seen standing there (the engine's own tail after a route).
+const PARKED_TAIL = 300;
+export function computeSim(output: string, nav: E.Nav | null): Sim {
   const scn = E.parseScenario(output || "");
   const A = scn.aircraft;
   const routes = A.map((a: any) => E.resolveRoute(a, nav, scn));
+  // An aircraft on the field gets no track, like one that cannot be placed:
+  // everything that reads the tracks (separation, the load strip, "N flying")
+  // then leaves it out without being told. It is drawn from scn.aircraft.
+  const parked = grounded(scn);
   const tracks: E.Track[] = A.map((a: any, i: number) =>
-    isFinite(a.lat) && isFinite(a.lon)
+    isFinite(a.lat) && isFinite(a.lon) && !parked[i]
       ? E.simulate(a, routes[i], { dt: 2 })
       : { t0: Math.round(a.start * 60), dt: 2, n: 0, endStep: -1 },
   );
   let T = 60;
-  for (const tr of tracks) T = Math.max(T, tr.t0 + tr.n * tr.dt);
+  tracks.forEach((tr, i) => {
+    T = Math.max(T, tr.t0 + (parked[i] ? PARKED_TAIL : tr.n * tr.dt));
+  });
   T = Math.ceil(T / 60) * 60;
   const freq: Record<string, number> = {};
   A.forEach((a: any) => {
@@ -72,7 +88,27 @@ function computeSim(output: string, nav: E.Nav | null): Sim {
     return nearField && a.alt < 8000 ? "dep" : scn.ils.length && a.dest === top ? "arr" : "ovf";
   });
   const splits = A.map((a: any, i: number) => splitUnresolved(a, routes[i], nav));
-  return { scn, routes, tracks, kinds, issues: checks(scn, nav, routes), splits, T, noNav: !nav };
+  return {
+    scn,
+    routes,
+    tracks,
+    kinds,
+    issues: checks(scn, nav, routes),
+    splits,
+    parked,
+    T,
+    noNav: !nav,
+  };
+}
+/** The pairs that lose separation, among the aircraft that fly: one standing
+ *  on the field has no track and is party to no loss. `a` and `b` index
+ *  scn.aircraft. */
+export function lossesOf(sim: Sim, sep: number) {
+  const idx = sim.tracks.map((t, i) => (t.n ? i : -1)).filter((i) => i >= 0);
+  return E.probeConflicts(
+    idx.map((i) => sim.tracks[i]),
+    { latSep: sep, vertSep: 1000 },
+  ).map((c: any) => ({ ...c, a: idx[c.a], b: idx[c.b] }));
 }
 
 /** A scenario's identity: its main airport, ILS lines and first controller.
@@ -127,15 +163,7 @@ export function PreviewTray({
   useEffect(() => {
     if (sim) setSep(sim.scn.ils.length ? 3 : 5);
   }, [scnId]); // eslint-disable-line react-hooks/exhaustive-deps
-  const flying = useMemo(() => (sim ? sim.tracks.map((t, i) => (t.n ? i : -1)) : []), [sim]);
-  const conflicts = useMemo(() => {
-    if (!sim) return [];
-    const idx = flying.filter((i) => i >= 0);
-    return E.probeConflicts(
-      idx.map((i) => sim.tracks[i]),
-      { latSep: sep, vertSep: 1000 },
-    ).map((c: any) => ({ ...c, a: idx[c.a], b: idx[c.b] }));
-  }, [sim, sep, flying]);
+  const conflicts = useMemo(() => (sim ? lossesOf(sim, sep) : []), [sim, sep]);
   const load = useMemo(
     () =>
       sim
@@ -224,7 +252,7 @@ export function PreviewTray({
   const dirty = useRef(true);
   const viewRef = useRef({ center: [46.6, 2.4], refLat: 46.6, zoom: 5 });
   const live = useRef<any>({});
-  live.current = { sim, conflicts, load, feats, rw, rules, sel, playing, speed, flying, open };
+  live.current = { sim, conflicts, load, feats, rw, rules, sel, playing, speed, open };
   useEffect(() => {
     dirty.current = true;
   });
@@ -273,9 +301,17 @@ export function PreviewTray({
       seekRef.current.value = String(Math.round(t));
     }
     if (clockRef.current) clockRef.current.textContent = `T+${fmtT(t)} / ${fmtT(s?.T || 0)}`;
-    let fly = 0;
-    for (const tr of s?.tracks || []) if (tr.n && t >= tr.t0 && t <= E.onRouteEnd(tr)) fly++;
-    if (flyRef.current) flyRef.current.textContent = s ? `${fly} flying` : "";
+    let fly = 0,
+      gnd = 0;
+    (s?.tracks || []).forEach((tr, i) => {
+      if (s!.parked[i]) gnd += t >= tr.t0 ? 1 : 0;
+      else if (tr.n && t >= tr.t0 && t <= E.onRouteEnd(tr)) fly++;
+    });
+    // "on ground" only in a scenario that has such traffic.
+    if (flyRef.current)
+      flyRef.current.textContent = !s
+        ? ""
+        : `${fly} flying` + (s.parked.some(Boolean) ? ` · ${gnd} on ground` : "");
   };
   const seek = (t: number) => {
     tRef.current = Math.max(0, Math.min(live.current.sim?.T || 0, t));
@@ -302,8 +338,9 @@ export function PreviewTray({
     };
     const s = live.current.sim as Sim | null;
     if (s) {
-      s.tracks.forEach((tr) => {
+      s.tracks.forEach((tr, i) => {
         for (let k = 0; k < tr.n; k += 20) add(tr.lat![k], tr.lon![k]);
+        if (s.parked[i]) add(s.scn.aircraft[i].lat, s.scn.aircraft[i].lon);
       });
       s.scn.ils.forEach((l: any) => add(l.lat, l.lon));
     }
@@ -329,10 +366,14 @@ export function PreviewTray({
     const v = viewRef.current;
     v.center = [(a + c) / 2, (b + d) / 2];
     v.refLat = v.center[0];
-    const wNM = Math.max((d - b) * 60 * Math.cos(v.refLat * D2R), 20),
-      hNM = Math.max((c - a) * 60, 20);
+    // Never closer than 20 NM across — except when nothing flies: stands are
+    // tens of metres apart, so a ground session is framed down to 1 NM.
+    const apron = !!s && s.parked.some(Boolean) && !s.tracks.some((tr) => tr.n),
+      floor = apron ? 1 : 20;
+    const wNM = Math.max((d - b) * 60 * Math.cos(v.refLat * D2R), floor),
+      hNM = Math.max((c - a) * 60, floor);
     const need = Math.max(wNM / 0.85, (hNM / 0.85) * (W / H));
-    v.zoom = Math.max(3, Math.min(12, 9 - Math.log2(need / (40 * (W / 1600)))));
+    v.zoom = Math.max(3, Math.min(apron ? MAX_ZOOM : 12, 9 - Math.log2(need / (40 * (W / 1600)))));
     dirty.current = true;
     return true;
   }, []);
@@ -393,9 +434,10 @@ export function PreviewTray({
         ctx.fillText("ILS " + l.name, v.px(lab[1]), v.py(lab[0]));
       }
       ctx.setLineDash([]);
-      // the selected aircraft's route
+      // the selected aircraft's route — not for one on the field: it does
+      // not fly it from where it stands
       const si = L.sel;
-      if (si >= 0 && s.routes[si] && isFinite(s.scn.aircraft[si].lat)) {
+      if (si >= 0 && s.routes[si] && isFinite(s.scn.aircraft[si].lat) && !s.parked[si]) {
         const a = s.scn.aircraft[si],
           r = s.routes[si];
         ctx.strokeStyle = "rgba(160,216,180,.9)";
@@ -426,54 +468,66 @@ export function PreviewTray({
       ctx.textBaseline = "top";
       ctx.textAlign = "left";
       s.tracks.forEach((tr, i) => {
-        const p = tr.n ? E.sample(tr, t) : null;
+        const a = s.scn.aircraft[i],
+          still = s.parked[i];
+        // On the field: where it starts, from its start time to the end.
+        const p: any = still ? (t >= tr.t0 ? a : null) : tr.n ? E.sample(tr, t) : null;
         if (!p) return;
         const x = v.px(p.lon),
           y = v.py(p.lat);
         if (x < -80 || x > W + 80 || y < -80 || y > H + 80) return;
-        const a = s.scn.aircraft[i],
-          isSel = i === si,
+        const isSel = i === si,
           col = isSel ? COL.sel : p.offRoute ? COL.off : COL[s.kinds[i]] || COL.ovf;
         ctx.fillStyle = col;
         ctx.strokeStyle = col;
         ctx.lineWidth = isSel ? 1.5 : 1;
-        for (let k = 1; k <= 5; k++) {
-          const q = E.sample(tr, t - k * 10);
-          if (!q) break;
-          ctx.globalAlpha = 0.75 - k * 0.11;
-          ctx.fillRect(v.px(q.lon) - 1, v.py(q.lat) - 1, 2, 2);
+        let lines: string[];
+        if (still) {
+          // A square, no speed vector and no trail: it reads as standing
+          // without its colour. One label line — stands are too close for
+          // three; the rest is under SELECTED.
+          ctx.strokeRect(x - 4, y - 4, 8, 8);
+          lines = [a.callsign];
+        } else {
+          for (let k = 1; k <= 5; k++) {
+            const q = E.sample(tr, t - k * 10);
+            if (!q) break;
+            ctx.globalAlpha = 0.75 - k * 0.11;
+            ctx.fillRect(v.px(q.lon) - 1, v.py(q.lat) - 1, 2, 2);
+          }
+          ctx.globalAlpha = 1;
+          const lead = E.destPoint(p.lat, p.lon, p.hdg, p.gs / 60);
+          ctx.beginPath();
+          ctx.moveTo(x, y);
+          ctx.lineTo(v.px(lead[1]), v.py(lead[0]));
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.moveTo(x, y - 5);
+          ctx.lineTo(x + 5, y + 4);
+          ctx.lineTo(x - 5, y + 4);
+          ctx.closePath();
+          ctx.stroke();
+          const r = s.routes[i],
+            next = r && p.wp < r.pts.length ? r.pts[p.wp].name : "";
+          const trend = p.vs > 200 ? "↑" : p.vs < -200 ? "↓" : " ";
+          lines = [
+            a.callsign,
+            `${altStr(p.alt)}${trend} ${String(Math.round(p.gs / 10)).padStart(2, "0")}`,
+            `${next} ${a.type}`.trim(),
+          ];
         }
-        ctx.globalAlpha = 1;
-        const lead = E.destPoint(p.lat, p.lon, p.hdg, p.gs / 60);
-        ctx.beginPath();
-        ctx.moveTo(x, y);
-        ctx.lineTo(v.px(lead[1]), v.py(lead[0]));
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.moveTo(x, y - 5);
-        ctx.lineTo(x + 5, y + 4);
-        ctx.lineTo(x - 5, y + 4);
-        ctx.closePath();
-        ctx.stroke();
-        const r = s.routes[i],
-          next = r && p.wp < r.pts.length ? r.pts[p.wp].name : "";
-        const trend = p.vs > 200 ? "↑" : p.vs < -200 ? "↓" : " ";
-        const lines = [
-          a.callsign,
-          `${altStr(p.alt)}${trend} ${String(Math.round(p.gs / 10)).padStart(2, "0")}`,
-          `${next} ${a.type}`.trim(),
-        ];
+        // The label sits above the symbol, its last line level with it.
         const tx = x + 14,
-          ty = y - 30;
+          ty = y - 4 - 13 * (lines.length - 1);
         ctx.globalAlpha = 0.6;
         ctx.beginPath();
         ctx.moveTo(x + 4, y - 4);
-        ctx.lineTo(tx - 2, ty + 28);
+        ctx.lineTo(tx - 2, y - 2);
         ctx.stroke();
         ctx.globalAlpha = 1;
         if (isSel) {
           ctx.fillStyle = "rgba(20,24,26,.75)";
-          ctx.fillRect(tx - 3, ty - 2, 96, 44);
+          ctx.fillRect(tx - 3, ty - 2, 96, 13 * lines.length + 5);
           ctx.fillStyle = col;
         }
         lines.forEach((ln, k) => ctx.fillText(ln, tx, ty + k * 13));
@@ -502,8 +556,10 @@ export function PreviewTray({
     tctx.fillStyle = "#1f2326";
     tctx.fillRect(0, 0, w, h);
     if (!s || !s.T) return;
+    // The strip counts the aircraft that fly. Its scale never divides by 0.
     const X = (t: number) => (t / s.T) * w,
-      max = Math.max(1, ...L.load);
+      peak = Math.max(0, ...L.load),
+      max = Math.max(1, peak);
     tctx.fillStyle = "rgba(124,174,206,.45)";
     tctx.beginPath();
     tctx.moveTo(0, h);
@@ -515,15 +571,19 @@ export function PreviewTray({
     tctx.lineTo(w, h);
     tctx.closePath();
     tctx.fill();
-    tctx.fillStyle = "#d0d6d8";
-    for (const tr of s.tracks) if (tr.n) tctx.fillRect(X(tr.t0), h - 4, 1, 4);
+    // When each aircraft appears: bright if it flies, dim if it stands.
+    s.tracks.forEach((tr, i) => {
+      if (!tr.n && !s.parked[i]) return;
+      tctx.fillStyle = tr.n ? "#d0d6d8" : "#8a9296";
+      tctx.fillRect(X(tr.t0), h - 4, 1, 4);
+    });
     tctx.fillStyle = "#dc3c28";
     for (const c of L.conflicts) tctx.fillRect(X(c.t1), 0, Math.max(2, X(c.t2) - X(c.t1)), 4);
     tctx.fillStyle = "#8a9296";
     tctx.font = "10px Arial, sans-serif";
     tctx.textBaseline = "top";
     tctx.textAlign = "left";
-    tctx.fillText(`peak ${max}`, 4, 6);
+    tctx.fillText(`peak ${peak}`, 4, 6);
     tctx.fillStyle = "#fff";
     tctx.fillRect(X(tRef.current) - 0.5, 0, 1, h);
   };
@@ -639,7 +699,7 @@ export function PreviewTray({
         lon = (v.x0 + mx / v.k) / D2R,
         lat = M.invMercY(v.y0 - my / v.k);
       const vr = viewRef.current;
-      vr.zoom = Math.min(13, Math.max(3, vr.zoom - e.deltaY * 0.0015));
+      vr.zoom = Math.min(MAX_ZOOM, Math.max(3, vr.zoom - e.deltaY * 0.0015));
       const v2 = curView();
       vr.center = [M.invMercY(M.mercY(lat) + my / v2.k), lon - mx / v2.k / D2R];
       dirty.current = true;
@@ -662,7 +722,13 @@ export function PreviewTray({
   const pick = (i: number, jump: boolean) => {
     setSel(i);
     const tr = sim?.tracks[i];
-    if (jump && tr && tr.n && (tRef.current < tr.t0 || tRef.current > tr.t0 + tr.n * tr.dt))
+    if (!jump || !sim || !tr) return;
+    // To a moment it is on the scope: once it has appeared, for one on the field.
+    if (
+      sim.parked[i]
+        ? tRef.current < tr.t0
+        : tr.n && (tRef.current < tr.t0 || tRef.current > tr.t0 + tr.n * tr.dt)
+    )
       seek(tr.t0 + 2);
   };
 
@@ -708,6 +774,7 @@ export function PreviewTray({
   // Unresolved points of the selected route: real faults, and the route's
   // tail beyond the sector file (see sim/checks.ts).
   const selSplit = (sim && sel >= 0 && sim.splits[sel]) || { head: [], tail: [] };
+  const selParked = !!sim && sel >= 0 && sim.parked[sel];
   const kv = (k: string, v: any) => (
     <div className="flex gap-2">
       <span className="w-[86px] flex-none text-tx7">{k}</span>
@@ -909,32 +976,42 @@ export function PreviewTray({
                   </div>
                   {kv(
                     "Starts",
-                    `T+${fmtT(a.start * 60)} at ${Math.round(a.alt)} ft, heading ${
+                    `T+${fmtT(a.start * 60)} ${selParked ? "on the ground at" : "at"} ${Math.round(a.alt)} ft, heading ${
                       isFinite(a.hdg) ? Math.round(a.hdg) + "°" : "not set"
                     }`,
                   )}
-                  {kv(
-                    "Flies",
-                    r.pts.map((p: any) => p.name + (p.alt != null ? "/" + p.alt : "")).join(" ") ||
-                      "straight ahead",
-                  )}
+                  {/* On the field: the route as written — PREVIEW does not
+                      fly it, so nothing is said about how it resolves. */}
+                  {selParked
+                    ? kv("Stands", "where it starts: PREVIEW does not taxi it or fly its route")
+                    : kv(
+                        "Flies",
+                        r.pts
+                          .map((p: any) => p.name + (p.alt != null ? "/" + p.alt : ""))
+                          .join(" ") || "straight ahead",
+                      )}
+                  {selParked &&
+                    kv("Route", a.routeTokens.map((k: any) => k.name).join(" ") || "none")}
                   {a.routeFromFp && kv("Route source", "flight plan route (no $ROUTE given)")}
                   {a.reqAlt && kv("REQALT", `${a.reqAlt.fix} at ${a.reqAlt.alt} ft`)}
-                  {selSplit.head.length > 0 &&
+                  {!selParked &&
+                    selSplit.head.length > 0 &&
                     kv(
                       "Not resolved",
                       <span className="text-am-fg">
                         {selSplit.head.map((u: any) => u.name).join(" ")}
                       </span>,
                     )}
-                  {selSplit.tail.length > 0 &&
+                  {!selParked &&
+                    selSplit.tail.length > 0 &&
                     kv(
                       r.pts.length ? "Beyond the file" : "Not resolved",
                       <span className={r.pts.length ? "" : "text-am-fg"}>
                         {selSplit.tail.map((u: any) => u.name).join(" ")}
                       </span>,
                     )}
-                  {r.skipped.length > 0 &&
+                  {!selParked &&
+                    r.skipped.length > 0 &&
                     kv("Skipped", r.skipped.map((u: any) => u.name).join(" "))}
                   {kv("Pseudo-pilot", a.pseudo || "none")}
                 </>
@@ -992,7 +1069,8 @@ export function PreviewTray({
           </span>
           <span
             ref={flyRef}
-            className="font-mono text-[10.5px] text-tx6 w-[64px] text-right flex-none"
+            className="font-mono text-[10.5px] text-tx6 min-w-[64px] whitespace-nowrap text-right flex-none"
+            data-preview-count
           />
         </div>
       </div>
