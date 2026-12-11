@@ -68,13 +68,14 @@ const reference = (ta: Track, tb: Track) => {
       j = Math.min(tb.n - 1, Math.round((t - tb.t0) / tb.dt));
     rows.push({
       t,
-      d: Math.fround(distNM(ta.lat![i], ta.lon![i], tb.lat![j], tb.lon![j])),
-      dAlt: Math.fround(Math.abs(ta.alt![i] - tb.alt![j])),
+      d: distNM(ta.lat![i], ta.lon![i], tb.lat![j], tb.lon![j]),
+      dAlt: Math.abs(ta.alt![i] - tb.alt![j]),
     });
   }
   return rows;
 };
-// What measureAt must say at time t, from those rows alone.
+// What measureAt must say at time t, from those rows alone. A loss is the
+// engine's row: infringing samples with no more than three clean ones between.
 const expected = (
   rows: ReturnType<typeof reference>,
   t: number,
@@ -83,15 +84,25 @@ const expected = (
 ) => {
   const last = rows[rows.length - 1];
   if (t > last.t) return { closest: null, loss: null, lost: false };
-  const ahead = rows.filter((r) => r.t >= t),
-    bad = ahead.filter((r) => r.d < latSep && r.dAlt < vertSep);
-  const least = (l: typeof rows) => l.reduce((m, r) => (r.d < m.d ? r : m), l[0]);
-  const near = rows[Math.min(rows.length - 1, Math.max(0, Math.round((t - rows[0].t) / 4)))];
-  return {
-    closest: least(ahead),
-    loss: bad.length ? { at: bad[0].t, worst: least(bad) } : null,
-    lost: near.d < latSep && near.dAlt < vertSep,
-  };
+  const bad = (r: (typeof rows)[number]) => r.d < latSep && r.dAlt < vertSep,
+    least = (l: typeof rows) => l.reduce((m, r) => (r.d < m.d ? r : m), l[0]);
+  const first = rows.findIndex((r) => r.t >= t), // the first sample at or after now
+    near = Math.min(rows.length - 1, Math.max(0, Math.round((t - rows[0].t) / 4))),
+    lost = bad(rows[near]);
+  // while lost, the loss in progress (from the sample that says so); else the next
+  let f = lost ? Math.min(near, first) : first;
+  while (f < rows.length && !bad(rows[f])) f++;
+  let loss = null;
+  if (f < rows.length) {
+    const part = [rows[f]];
+    for (let k = f + 1, lastBad = f; k < rows.length && k - lastBad <= 3; k++)
+      if (bad(rows[k])) {
+        part.push(rows[k]);
+        lastBad = k;
+      }
+    loss = { at: rows[f].t, worst: least(part) };
+  }
+  return { closest: least(rows.slice(first)), loss, lost };
 };
 const plain = (c: any) => (c ? { t: c.t, d: c.d, dAlt: c.dAlt } : null);
 
@@ -122,6 +133,63 @@ const PAIRS: [string, Track, Track][] = [
     ]),
   ],
   ["in trail, one minute apart", eastbound(), eastbound({ start: 1 })],
+  // One stands still; the other comes down from 8 NM north to 4 NM, goes back,
+  // waits, comes down to 2 NM and goes back: two losses of 5 NM, 4.0 then 2.0.
+  [
+    "two separate losses",
+    made(
+      0,
+      2,
+      Array.from({ length: 141 }, () => [45, 0, 9000] as [number, number, number]),
+    ),
+    made(
+      0,
+      2,
+      [
+        ...Array.from({ length: 20 }, (_, k) => 8 - (4 * k) / 20),
+        ...Array.from({ length: 20 }, (_, k) => 4 + (4 * k) / 20),
+        ...Array.from({ length: 20 }, () => 8),
+        ...Array.from({ length: 30 }, (_, k) => 8 - (6 * k) / 30),
+        ...Array.from({ length: 30 }, (_, k) => 2 + (6 * k) / 30),
+        ...Array.from({ length: 21 }, () => 8),
+      ].map((nm) => [45 + nm / 60, 0, 9000] as [number, number, number]),
+    ),
+  ],
+  // One sample every 4 s. Under 5 NM at samples 1, 2 and 5 (two clean ones
+  // between: the same loss, as the engine bridges it), then at 9 (three clean
+  // ones between: another loss).
+  [
+    "a bridged gap, then another loss",
+    made(
+      0,
+      4,
+      Array.from({ length: 14 }, () => [45, 0, 9000] as [number, number, number]),
+    ),
+    made(
+      0,
+      4,
+      [8, 3, 3.5, 8, 8, 2, 8, 8, 8, 1, 8, 8, 8, 8].map(
+        (nm) => [45 + nm / 60, 0, 9000] as [number, number, number],
+      ),
+    ),
+  ],
+  // Two aircraft 2 NM apart from the first second: lost as the replay opens.
+  [
+    "inside the minimum from the start",
+    made(
+      0,
+      2,
+      Array.from({ length: 60 }, (_, k) => [45, k * 0.001, 9000] as [number, number, number]),
+    ),
+    made(
+      0,
+      2,
+      Array.from(
+        { length: 60 },
+        (_, k) => [45 + 2 / 60, k * 0.001, 9000] as [number, number, number],
+      ),
+    ),
+  ],
 ];
 
 describe("pairSeries — two tracks over the time both are on their routes", () => {
@@ -188,6 +256,10 @@ describe("pairSeries — two tracks over the time both are on their routes", () 
     // a distance equal to the minimum is separated: the minimum is lost below it
     expect(worstLoss(t, t.d[0], 1000)).toBe(null);
     expect(worstLoss(t, t.d[0] + 0.001, 1000)).not.toBe(null);
+    expect(measureAt(t, t.t0 + 20, { latSep: t.d[0], vertSep: 1000 })!.lost).toBe(false);
+    expect(measureAt(t, t.t0 + 20, { latSep: t.d[0] + 0.001, vertSep: 1000 })!.lost).toBe(true);
+    // the last sample of a pair that is not closing is not "where a route ends"
+    expect(measureAt(t, t.t1)!.closest!.atEnd).toBeUndefined();
   });
 });
 
@@ -239,9 +311,12 @@ describe("measureAt — the pair now, and what is coming", () => {
             `loss at ${t} for ${latSep} NM / ${vertSep} ft`,
           ).toEqual(want.loss && { at: want.loss.at, worst: plain(want.loss.worst) });
           if (m.closest) expect(m.closest.t).toBeGreaterThanOrEqual(t);
-          if (m.loss) expect(m.loss.at).toBeGreaterThanOrEqual(t);
+          // a loss ahead starts ahead; one in progress starts at the sample
+          // that says so, which can be the one just behind now
+          if (m.loss) expect(m.loss.at).toBeGreaterThan(m.lost ? t - 4 : t - 1e-9);
+          expect(m.lost && !m.loss).toBe(false);
         }
-      expect(seen).toBeGreaterThan(30);
+      expect(seen).toBeGreaterThan(20);
     });
 
   it("is null while either aircraft is not flying; nothing ahead once a route has ended", () => {
@@ -308,18 +383,79 @@ describe("measureAt — the pair now, and what is coming", () => {
         expect(w === null, `${name} at ${latSep} NM`).toBe(list.length === 0);
         if (!list.length) continue;
         listed++;
-        // each row starts where the tool says the next loss starts
+        // each row starts where the tool says the next loss starts, and the
+        // worst the tool gives for THAT loss is the row's own
         for (const row of list) {
-          const m = measureAt(sr, row.t1, { latSep, vertSep: 1000 })!;
-          expect(m.loss!.at, `${name} at ${latSep} NM`).toBe(row.t1);
-          expect(m.lost).toBe(true);
+          for (const t of [row.t1 - 30, row.t1 - 1, row.t1]) {
+            const m = measureAt(sr, t, { latSep, vertSep: 1000 });
+            // (not from a moment when another of the pair's losses comes first)
+            if (!m || list.some((o: any) => o !== row && o.t2 >= t - 2 && o.t1 <= row.t1)) continue;
+            expect(m.loss!.at, `${name} at ${latSep} NM, ${t}`).toBe(row.t1);
+            expect(m.loss!.worst.t, `${name} at ${latSep} NM, ${t}`).toBe(row.tMin);
+            expect(m.loss!.worst.d).toBeCloseTo(row.minD, 9);
+            expect(m.loss!.worst.dAlt).toBeCloseTo(row.dAlt, 6);
+          }
+          expect(measureAt(sr, row.t1, { latSep, vertSep: 1000 })!.lost).toBe(true);
         }
         const worstRow = list.reduce((m: any, r: any) => (r.minD < m.minD ? r : m), list[0]);
         expect(w!.t).toBe(worstRow.tMin);
-        expect(w!.d).toBeCloseTo(worstRow.minD, 4);
-        expect(w!.dAlt).toBeCloseTo(worstRow.dAlt, 2);
+        expect(w!.d).toBeCloseTo(worstRow.minD, 9);
+        expect(w!.dAlt).toBeCloseTo(worstRow.dAlt, 6);
       }
-    expect(listed).toBeGreaterThan(6);
+    expect(listed).toBeGreaterThan(8);
+  });
+
+  it("a pair that loses it twice: each loss has its own worst, the pair has one", () => {
+    const [, ta, tb] = PAIRS.find((p) => p[0] === "two separate losses")!;
+    const sr = pairSeries(ta, tb)!,
+      sep = { latSep: 5, vertSep: 1000 },
+      list = probeConflicts([ta, tb], sep);
+    expect(list.map((r: any) => [r.t1, r.tMin, +r.minD.toFixed(1)])).toEqual([
+      [32, 40, 4.0],
+      [152, 180, 2.0],
+    ]);
+    // before the first: that one, not the worse one after it
+    const before = measureAt(sr, 0, sep)!;
+    expect([before.loss!.at, before.loss!.worst.t, +before.loss!.worst.d.toFixed(1)]).toEqual([
+      32, 40, 4.0,
+    ]);
+    expect(before.lost).toBe(false);
+    // inside the first, past its worst: nothing worse is left of it
+    const inside = measureAt(sr, 44, sep)!;
+    expect(inside.lost).toBe(true);
+    expect(inside.loss!.worst.t).toBe(44);
+    // between the two: the second
+    const between = measureAt(sr, 100, sep)!;
+    expect([between.lost, between.loss!.at, between.loss!.worst.t]).toEqual([false, 152, 180]);
+    // after both: none
+    expect(measureAt(sr, 260, sep)!.loss).toBe(null);
+    // the pair's worst, for the MEASURE row
+    expect([worstLoss(sr, 5, 1000)!.t, +worstLoss(sr, 5, 1000)!.d.toFixed(1)]).toEqual([180, 2.0]);
+  });
+
+  it("a loss is the engine's row: two clean samples are bridged, three end it", () => {
+    const [, ta, tb] = PAIRS.find((p) => p[0] === "a bridged gap, then another loss")!;
+    const sr = pairSeries(ta, tb)!,
+      sep = { latSep: 5, vertSep: 1000 },
+      list = probeConflicts([ta, tb], sep);
+    expect(list.map((r: any) => [r.t1, r.t2, r.tMin, +r.minD.toFixed(1)])).toEqual([
+      [4, 20, 20, 2.0],
+      [36, 36, 36, 1.0],
+    ]);
+    const m = measureAt(sr, 0, sep)!;
+    expect([m.loss!.at, m.loss!.worst.t, +m.loss!.worst.d.toFixed(1)]).toEqual([4, 20, 2.0]);
+    // in the bridged gap the pair is not lost at that sample; its loss is still the first
+    const gap = measureAt(sr, 12, sep)!;
+    expect([gap.lost, gap.loss!.at, gap.loss!.worst.t]).toEqual([false, 20, 20]);
+    expect(measureAt(sr, 24, sep)!.loss!.worst.t).toBe(36);
+  });
+
+  it("a pair inside the minimum from its first second is lost as the replay opens", () => {
+    const [, ta, tb] = PAIRS.find((p) => p[0] === "inside the minimum from the start")!;
+    const sr = pairSeries(ta, tb)!,
+      m = measureAt(sr, sr.t0, { latSep: 3, vertSep: 1000 })!;
+    expect(sr.t0).toBe(0);
+    expect([m.lost, m.loss!.at]).toEqual([true, 0]);
   });
 
   it("flags a closest point that is only where a route ends, the two still closing", () => {
@@ -353,7 +489,7 @@ describe("pickForMeasure — which pairs are measured", () => {
       ["AFR1", "BAW2"],
       ["EZY3", "AFR1"],
     ]);
-    expect(pick(st, "BAW2", "AFR1").pairs).toEqual([["EZY3", "AFR1"]]);
+    expect(pick(st, "BAW2", "AFR1")).toEqual({ pairs: [["EZY3", "AFR1"]], first: null });
   });
   it(`keeps ${MAX_PAIRS} pairs: the oldest goes`, () => {
     let st = NO_MEASURE;

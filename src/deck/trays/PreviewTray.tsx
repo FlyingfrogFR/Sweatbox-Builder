@@ -356,6 +356,9 @@ export function PreviewTray({
   // labels as drawn (a click on one lets go of the pair).
   const mouse = useRef<{ x: number; y: number } | null>(null);
   const labels = useRef<{ x: number; y: number; w: number; h: number; a: string; b: string }[]>([]);
+  // …and which of the spots around its line each label last took, so it does
+  // not hop from side to side while the traffic moves.
+  const spots = useRef(new Map<string, number>());
 
   const curView = () => {
     const { W, H } = size.current,
@@ -590,8 +593,9 @@ export function PreviewTray({
   // SEP tool: a dotted line between the two aircraft of each measured pair
   // with the distance and level difference now, then what is coming on the
   // routes as written: the closest they get, or the loss of the minimum in
-  // force and its worst. Amber: a loss is ahead. Red: it is lost now, at the
-  // 4 s sample SEPARATION counts on. Once a route has ended nothing is judged.
+  // force and its worst. Amber: a loss is ahead. Red, and the word "lost": it
+  // is lost now, at the 4 s sample SEPARATION counts on. Once a route has
+  // ended nothing is judged.
   const drawMeasures = (ctx: CanvasRenderingContext2D, v: any, s: Sim, t: number) => {
     const L = live.current,
       { W, H } = size.current;
@@ -604,22 +608,29 @@ export function PreviewTray({
     ctx.textBaseline = "top";
     ctx.textAlign = "left";
     ctx.lineWidth = 1;
-    // what a label must not cover: every aircraft drawn, with its tag
-    const keep = hits.current.map((h) => ({ x: h.x - 8, y: h.y - 34, w: 120, h: 46 }));
+    // what a label must not cover: every aircraft drawn — its symbol at any
+    // price, its tag as far as possible
+    const symbols = hits.current.map((h) => ({ x: h.x - 9, y: h.y - 9, w: 18, h: 18 })),
+      tags = hits.current.map((h) => ({ x: h.x + 9, y: h.y - 34, w: 104, h: 46 }));
     const overlap = (x: number, y: number, w: number, h: number, r: any) =>
       Math.max(0, Math.min(x + w, r.x + r.w) - Math.max(x, r.x)) *
       Math.max(0, Math.min(y + h, r.y + r.h) - Math.max(y, r.y));
     const nmft = (c: { d: number; dAlt: number }) =>
       `${c.d.toFixed(1)} NM ${Math.round(c.dAlt)} ft`;
+    const seen = new Set<string>(),
+      // labels already placed this frame, where they really are (drawing
+      // rounds them: costs must not jump with that pixel)
+      placed: { x: number; y: number; w: number; h: number }[] = [];
     for (const p of L.pairs as any[]) {
       const pa = p.ia >= 0 ? at(p.ia) : null,
         pb = p.ib >= 0 ? at(p.ib) : null;
       if (!pa || !pb) continue;
-      const ended = pa.offRoute || pb.offRoute,
+      // past its route an aircraft is no longer counted, here as in SEPARATION
+      const ended = t > E.onRouteEnd(s.tracks[p.ia]) || t > E.onRouteEnd(s.tracks[p.ib]),
         m = p.s && !ended ? MS.measureAt(p.s, t, { latSep: L.sep, vertSep: 1000 }) : null;
       const d = m ? m.d : E.distNM(pa.lat, pa.lon, pb.lat, pb.lon),
         dAlt = m ? m.dAlt : Math.abs(pa.alt - pb.alt);
-      const lost = !!m && m.lost,
+      const lost = !!m && m.lost && !!m.loss,
         col = lost ? MEAS.lost : m && m.loss ? MEAS.ahead : MEAS.line;
       const x1 = v.px(pa.lon),
         y1 = v.py(pa.lat),
@@ -632,59 +643,102 @@ export function PreviewTray({
       ctx.lineTo(x2, y2);
       ctx.stroke();
       ctx.setLineDash([]);
-      const l1 = nmft({ d, dAlt });
       let l2 = ended ? "route ended" : "";
-      if (m && m.closest) {
-        if (m.loss && !lost) l2 = `loss in ${fmtT(m.loss.at - t)}, min ${nmft(m.loss.worst)}`;
-        else {
-          // while it is lost, the worst of the loss; else the closest approach
-          const c = lost && m.loss ? m.loss.worst : m.closest;
-          l2 =
-            c.t <= t || d <= c.d + 0.05
-              ? "closest now"
-              : c.atEnd
-                ? `${nmft(c)} at route end in ${fmtT(c.t - t)}`
-                : `min ${nmft(c)} in ${fmtT(c.t - t)}`;
+      if (m && m.loss) {
+        // a loss: said in words as well as in colour, with the worst of it
+        const w = m.loss.worst;
+        l2 = !lost
+          ? `loss in ${fmtT(m.loss.at - t)}, worst ${nmft(w)}`
+          : w.t <= t || d <= w.d + 0.05
+            ? "lost, worst now"
+            : `lost, worst ${nmft(w)} in ${fmtT(w.t - t)}`;
+      } else if (m && m.closest) {
+        const c = m.closest;
+        l2 = c.atEnd
+          ? `${nmft(c)} at route end` + (c.t > t ? ` in ${fmtT(c.t - t)}` : "")
+          : c.t <= t || d <= c.d + 0.05
+            ? "closest now"
+            : `min ${nmft(c)} in ${fmtT(c.t - t)}`;
+      }
+      // The lines of the label, wrapped to the scope when it is narrow.
+      const lines: string[] = [];
+      for (const text of [nmft({ d, dAlt }), l2]) {
+        let line = "";
+        for (const word of text ? text.split(" ") : []) {
+          const next = line ? line + " " + word : word;
+          if (line && ctx.measureText(next).width > W - 34) {
+            lines.push(line);
+            line = word;
+          } else line = next;
         }
+        if (line) lines.push(line);
       }
       // The label sits by the middle of the part of the line that is on the
-      // scope, on the side where it covers the least traffic.
+      // scope, at the spot around it that covers the least traffic — never an
+      // aircraft's symbol — and it keeps its spot until another is clearly
+      // better.
       const seg = clipSegment(x1, y1, x2, y2, W, H);
       if (!seg) continue;
-      const mx = (seg[0] + seg[2]) / 2,
-        my = (seg[1] + seg[3]) / 2,
-        bw = Math.ceil(Math.max(ctx.measureText(l1).width, ctx.measureText(l2).width)) + 24,
-        bh = l2 ? 31 : 18;
-      let bx = 0,
-        by = 0,
-        best = Infinity;
-      for (const [cx, cy] of [
-        [mx + 8, my + 8],
-        [mx + 8, my - 8 - bh],
-        [mx - 8 - bw, my + 8],
-        [mx - 8 - bw, my - 8 - bh],
-      ]) {
-        const x = Math.round(Math.max(2, Math.min(W - bw - 2, cx))),
-          y = Math.round(Math.max(2, Math.min(H - bh - 2, cy)));
-        let cost = 0;
-        for (const r of keep) cost += overlap(x, y, bw, bh, r);
-        for (const r of labels.current) cost += overlap(x, y, bw, bh, r);
-        if (cost < best) {
-          best = cost;
-          bx = x;
-          by = y;
-        }
+      const bw = Math.min(
+          W - 4,
+          Math.ceil(Math.max(...lines.map((ln) => ctx.measureText(ln).width))) + 24,
+        ),
+        bh = 5 + 13 * lines.length;
+      // Spots: around the middle of the visible line first, then a third of
+      // the way to either end, close by or a little further out.
+      const cand: { x: number; y: number; cost: number }[] = [];
+      for (const [f, far, offs] of [
+        [0.5, 0, [8, 30, 56, 90]],
+        [0.32, 60, [8, 30]],
+        [0.68, 60, [8, 30]],
+      ] as [number, number, number[]][]) {
+        const ax = seg[0] + (seg[2] - seg[0]) * f,
+          ay = seg[1] + (seg[3] - seg[1]) * f;
+        for (const off of offs)
+          for (const [cx, cy] of [
+            [ax + off, ay + off],
+            [ax + off, ay - off - bh],
+            [ax - off - bw, ay + off],
+            [ax - off - bw, ay - off - bh],
+          ]) {
+            const x = Math.max(2, Math.min(W - bw - 2, cx)),
+              y = Math.max(2, Math.min(H - bh - 2, cy));
+            let cost = far + off * 3;
+            for (const r of symbols) if (overlap(x, y, bw, bh, r) > 0) cost += 1e6;
+            for (const r of tags) cost += 1.5 * overlap(x, y, bw, bh, r);
+            // another label under this one cannot be read at all
+            for (const r of placed) cost += 8 * overlap(x, y, bw, bh, r);
+            cand.push({ x, y, cost });
+          }
       }
+      const key = p.x + "|" + p.y;
+      seen.add(key);
+      let pick = spots.current.get(key) ?? -1,
+        best = 0;
+      for (let k = 1; k < cand.length; k++) if (cand[k].cost < cand[best].cost) best = k;
+      // stay unless the spot is bad (on a symbol) or another is better by a
+      // clear margin: a quarter of the label
+      if (
+        pick < 0 ||
+        pick >= cand.length ||
+        cand[pick].cost >= 1e6 ||
+        cand[pick].cost > cand[best].cost + Math.max(600, (bw * bh) / 4)
+      )
+        pick = best;
+      spots.current.set(key, pick);
+      placed.push({ x: cand[pick].x, y: cand[pick].y, w: bw, h: bh });
+      const bx = Math.round(cand[pick].x),
+        by = Math.round(cand[pick].y);
       ctx.fillStyle = "rgba(20,24,26,.85)";
       ctx.fillRect(bx, by, bw, bh);
       ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
       ctx.fillStyle = col;
-      ctx.fillText(l1, bx + 5, by + 3);
-      if (l2) ctx.fillText(l2, bx + 5, by + 16);
+      lines.forEach((ln, k) => ctx.fillText(ln, bx + 5, by + 3 + 13 * k));
       ctx.fillStyle = "#8a9296";
       ctx.fillText("×", bx + bw - 12, by + 3);
       labels.current.push({ x: bx, y: by, w: bw, h: bh, a: p.x, b: p.y });
     }
+    for (const key of [...spots.current.keys()]) if (!seen.has(key)) spots.current.delete(key);
     // the pair being picked: a ring on the first aircraft, a ruler to the pointer
     const first = L.meas.first === null ? undefined : L.byKey.get(L.meas.first),
       pf = first === undefined ? null : at(first);
@@ -829,9 +883,10 @@ export function PreviewTray({
     e.currentTarget.setPointerCapture(e.pointerId);
   };
   // What is under a point of the scope: the nearest aircraft within 18 px,
-  // or a measured pair's label. An aircraft wins over a label lying on it —
-  // except on the label's ×, which always lets go of the pair. Of two labels
-  // one over the other, the one drawn last (on top) is the one hit.
+  // or a measured pair's label. An aircraft wins over a label lying near it —
+  // except on the label's × (its top right corner), which lets go of the pair
+  // unless an aircraft is right under the pointer. Of two labels one over the
+  // other, the one drawn last (on top) is the one hit.
   const under = (x: number, y: number) => {
     let ac = -1,
       bd = 18 * 18;
@@ -845,7 +900,8 @@ export function PreviewTray({
     for (let k = labels.current.length - 1; k >= 0; k--) {
       const l = labels.current[k];
       if (x < l.x || x > l.x + l.w || y < l.y || y > l.y + l.h) continue;
-      if (ac < 0 || x >= l.x + l.w - 16) return { label: l, ac: -1 };
+      const onX = x >= l.x + l.w - 16 && y <= l.y + 16;
+      if (ac < 0 || (onX && bd > 8 * 8)) return { label: l, ac: -1 };
       break;
     }
     return { label: undefined, ac };
@@ -992,12 +1048,27 @@ export function PreviewTray({
   // focus goes to something under it (Ctrl+E opening the name plate, Tab
   // walking on), the tray steps back so what has the keyboard is in sight.
   const trayRef = useRef<HTMLDivElement>(null);
+  // MEASURE sits under CHECKS, which can be long: bring it into view when the
+  // tool is taken up and when a pair is added.
+  const measRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (open && (measuring || meas.pairs.length))
+      measRef.current?.scrollIntoView({ block: "nearest" });
+  }, [open, measuring, meas.pairs.length]);
   useEffect(() => {
     if (!open || !full) return;
+    // Going full with the focus left on a control now covered (the dock's
+    // PREVIEW key): bring it into the tray, or the window coming back from
+    // another application would count as the focus going under it.
+    const root = trayRef.current,
+      trayEl = root?.closest(".dk-tray");
+    if (root && trayEl && !trayEl.contains(document.activeElement)) root.focus();
     const onFocus = (e: FocusEvent) => {
       const tg = e.target as HTMLElement | null,
         tray = trayRef.current?.closest(".dk-tray");
-      if (!tg || !tray || tray.contains(tg) || tg.closest?.('[aria-modal="true"]')) return;
+      if (!tg || !tray || tray.contains(tg)) return;
+      if (tg.closest?.('[aria-modal="true"]') || document.querySelector('[aria-modal="true"]'))
+        return;
       setFull(false);
     };
     document.addEventListener("focusin", onFocus);
@@ -1029,14 +1100,14 @@ export function PreviewTray({
       onDone={close}
       headExtra={
         <span className="flex flex-wrap items-center gap-x-2 gap-y-1.5 ml-1.5 min-w-0">
-          <span className="flex items-center gap-2 min-w-0 flex-[1_1_120px]">
+          <span className="flex items-center gap-2 min-w-0 flex-[1_1_250px]">
             <select
               value={picked}
               onChange={(e) =>
                 setUnitPick(e.target.value ? { id: scnId, label: e.target.value } : null)
               }
               disabled={!maps.units.length}
-              className={`${INPUT} w-[170px] min-w-0 shrink`}
+              className={`${INPUT} w-[170px] min-w-[112px] shrink`}
               title="CoFrance map unit — taken from the scenario; choose another to override"
             >
               <option value="">
@@ -1086,35 +1157,42 @@ export function PreviewTray({
               )}
             </span>
           </span>
-          <DeckKey
-            size="sm"
-            className="flex-none"
-            onClick={fitView}
-            title="Frame the whole scenario"
-          >
-            FIT
-          </DeckKey>
-          <Latch
-            on={measuring}
-            onClick={() => setMeasuring((x) => !x)}
-            title="Measure between two aircraft: click one, then the other (M). Shift+click does the same without it."
-            className="flex-none"
-          >
-            SEP
-          </Latch>
-          <Latch
-            on={full}
-            onClick={() => setFull((x) => !x)}
-            title="Use the whole window (F). Escape comes back."
-            className="flex-none"
-          >
-            FULL
-          </Latch>
+          <span className="flex items-center gap-2 flex-none">
+            <DeckKey
+              size="sm"
+              className="flex-none"
+              onClick={fitView}
+              title="Frame the whole scenario"
+            >
+              FIT
+            </DeckKey>
+            <Latch
+              on={measuring}
+              onClick={() => setMeasuring((x) => !x)}
+              title="Measure between two aircraft: click one, then the other (M). Shift+click does the same without it."
+              className="flex-none"
+            >
+              SEP
+            </Latch>
+            <Latch
+              on={full}
+              onClick={() => setFull((x) => !x)}
+              title="Use the whole window (F). Escape comes back."
+              className="flex-none"
+            >
+              FULL
+            </Latch>
+          </span>
         </span>
       }
       full={full}
     >
-      <div ref={trayRef} className="h-full flex flex-col min-h-0" data-preview>
+      <div
+        ref={trayRef}
+        tabIndex={-1}
+        className="h-full flex flex-col min-h-0 outline-none"
+        data-preview
+      >
         <div className="flex-1 min-h-0 flex">
           {/* scope */}
           <div ref={boxRef} className="relative flex-1 min-w-0" style={{ background: M.SCOPE_BG }}>
@@ -1143,8 +1221,51 @@ export function PreviewTray({
                 ! Load navdata in SETUP to resolve routes
               </div>
             )}
+            <section className="px-3 pt-2.5 pb-2 border-b border-bd1" data-preview-checks>
+              <div className="flex items-center gap-2 mb-1.5">
+                <span className={HEAD}>CHECKS</span>
+                <span className="text-tx7 text-[10px]">
+                  {nErr} error{nErr === 1 ? "" : "s"} · {nWarn} warning{nWarn === 1 ? "" : "s"}
+                </span>
+                <span className="flex-1" />
+                {nInfo > 0 && (
+                  <Latch on={showNotes} onClick={() => setShowNotes((x) => !x)}>
+                    NOTES {nInfo}
+                  </Latch>
+                )}
+              </div>
+              <div className="flex flex-col gap-0.5">
+                {issues
+                  .filter((i) => i.level !== "info" || showNotes)
+                  .map((i, k) => (
+                    <button
+                      key={k}
+                      onClick={() => i.idx >= 0 && pick(i.idx, true)}
+                      className="text-left px-1.5 py-1 rounded hover:bg-inset leading-snug"
+                      data-level={i.level}
+                    >
+                      <span className={i.level === "info" ? "text-tx7" : "text-am-fg"}>
+                        {i.level === "error" ? "×" : i.level === "warn" ? "!" : "·"}
+                      </span>{" "}
+                      <b className="text-tx2">{i.cs || "File"}</b>{" "}
+                      <span className="text-tx5">{i.msg}</span>
+                    </button>
+                  ))}
+                {sim && !issues.some((i) => i.level !== "info" || showNotes) && (
+                  <div className="text-tx7 px-1.5 py-1">
+                    {nInfo > 0
+                      ? `No errors or warnings. ${nInfo} note${nInfo === 1 ? "" : "s"} behind NOTES.`
+                      : "Nothing found."}
+                  </div>
+                )}
+              </div>
+            </section>
             {(measuring || pairs.length > 0 || meas.first !== null) && (
-              <section className="px-3 pt-2.5 pb-2 border-b border-bd1" data-preview-measure>
+              <section
+                ref={measRef}
+                className="px-3 pt-2.5 pb-2 border-b border-bd1"
+                data-preview-measure
+              >
                 <div className="flex items-center gap-1.5 mb-1.5">
                   <span className={HEAD}>MEASURE</span>
                   <span className="text-tx7 text-[10px]">on the routes as written</span>
@@ -1213,45 +1334,6 @@ export function PreviewTray({
                 </div>
               </section>
             )}
-            <section className="px-3 pt-2.5 pb-2 border-b border-bd1" data-preview-checks>
-              <div className="flex items-center gap-2 mb-1.5">
-                <span className={HEAD}>CHECKS</span>
-                <span className="text-tx7 text-[10px]">
-                  {nErr} error{nErr === 1 ? "" : "s"} · {nWarn} warning{nWarn === 1 ? "" : "s"}
-                </span>
-                <span className="flex-1" />
-                {nInfo > 0 && (
-                  <Latch on={showNotes} onClick={() => setShowNotes((x) => !x)}>
-                    NOTES {nInfo}
-                  </Latch>
-                )}
-              </div>
-              <div className="flex flex-col gap-0.5">
-                {issues
-                  .filter((i) => i.level !== "info" || showNotes)
-                  .map((i, k) => (
-                    <button
-                      key={k}
-                      onClick={() => i.idx >= 0 && pick(i.idx, true)}
-                      className="text-left px-1.5 py-1 rounded hover:bg-inset leading-snug"
-                      data-level={i.level}
-                    >
-                      <span className={i.level === "info" ? "text-tx7" : "text-am-fg"}>
-                        {i.level === "error" ? "×" : i.level === "warn" ? "!" : "·"}
-                      </span>{" "}
-                      <b className="text-tx2">{i.cs || "File"}</b>{" "}
-                      <span className="text-tx5">{i.msg}</span>
-                    </button>
-                  ))}
-                {sim && !issues.some((i) => i.level !== "info" || showNotes) && (
-                  <div className="text-tx7 px-1.5 py-1">
-                    {nInfo > 0
-                      ? `No errors or warnings. ${nInfo} note${nInfo === 1 ? "" : "s"} behind NOTES.`
-                      : "Nothing found."}
-                  </div>
-                )}
-              </div>
-            </section>
             <section className="px-3 pt-2.5 pb-2 border-b border-bd1" data-preview-sep>
               <div className="flex items-center gap-1.5 mb-1.5">
                 <span className={HEAD}>SEPARATION</span>

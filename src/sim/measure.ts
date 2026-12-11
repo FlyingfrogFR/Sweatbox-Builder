@@ -12,7 +12,10 @@
 // Two different things are told apart: the CLOSEST the two get (lateral
 // distance alone, whatever the levels) and a LOSS (both minima infringed at
 // once). A pair can cross 2000 ft apart and lose separation a minute later
-// while one descends through the other's level.
+// while one descends through the other's level. A pair can also lose it
+// twice: losses are split as probeConflicts splits its rows (two clean
+// samples between two infringing ones are bridged, three end the loss), and
+// what is said of "the next loss" is about that one alone.
 import { sample, distNM, bearing, onRouteEnd, type Track } from "./engine";
 
 const STEP = 4;
@@ -23,12 +26,13 @@ export interface PairSeries {
   /** First and last sampled second with both aircraft on their routes. */
   t0: number;
   t1: number;
-  /** Lateral distance (NM) and altitude difference (ft) every 4 s from t0. */
-  d: Float32Array;
-  dAlt: Float32Array;
+  /** Lateral distance (NM) and altitude difference (ft) every 4 s from t0
+   *  (doubles: the engine compares doubles, and ties must fall the same way). */
+  d: Float64Array;
+  dAlt: Float64Array;
   /** closest[k]: index of the smallest distance from sample k to the end. */
   closest: Int32Array;
-  loss: Map<string, { next: Int32Array; worst: Int32Array }>;
+  loss: Map<string, { next: Int32Array; worst: Int32Array; overall: number }>;
 }
 export interface Closest {
   d: number;
@@ -48,7 +52,8 @@ export interface Measure {
   closest: Closest | null;
   /** The minimum in force, at the sample nearest to now: lost or not. */
   lost: boolean;
-  /** The next loss (now included): when it starts, and its worst — the
+  /** The loss in progress, else the next one: when it starts (the nearest
+   *  sample while lost), and the worst of what is left of THAT loss — the
    *  smallest distance while both minima are infringed. Null if none. */
   loss: { at: number; worst: Closest } | null;
 }
@@ -63,8 +68,8 @@ export function pairSeries(ta: Track, tb: Track): PairSeries | null {
     end = Math.min(onRouteEnd(ta), onRouteEnd(tb));
   if (!(end >= t0)) return null;
   const n = Math.floor((end - t0) / STEP) + 1,
-    d = new Float32Array(n),
-    dAlt = new Float32Array(n),
+    d = new Float64Array(n),
+    dAlt = new Float64Array(n),
     closest = new Int32Array(n);
   for (let k = 0; k < n; k++) {
     const t = t0 + k * STEP,
@@ -81,8 +86,9 @@ export function pairSeries(ta: Track, tb: Track): PairSeries | null {
 }
 
 /** For one pair of minima: next[k] is the first sample from k on with both
- *  infringed, worst[k] the one of them with the smallest distance (the
- *  earlier on a tie); -1 when there is none. */
+ *  infringed; worst[k] the sample with the smallest distance among the
+ *  infringing ones from k on IN THAT LOSS (the earlier on a tie); overall the
+ *  worst of every loss. -1 when there is none. */
 function lossIndex(s: PairSeries, latSep: number, vertSep: number) {
   const key = latSep + "|" + vertSep;
   let ix = s.loss.get(key);
@@ -91,16 +97,21 @@ function lossIndex(s: PairSeries, latSep: number, vertSep: number) {
       next = new Int32Array(n),
       worst = new Int32Array(n);
     let nx = -1,
-      w = -1;
+      w = -1,
+      overall = -1;
     for (let k = n - 1; k >= 0; k--) {
       if (s.d[k] < latSep && s.dAlt[k] < vertSep) {
+        // three clean samples or more before the next infringing one: that
+        // one opened another loss, this sample closes an earlier one
+        if (nx >= 0 && nx - k > 3) w = -1;
         nx = k;
         if (w < 0 || s.d[k] <= s.d[w]) w = k;
+        if (overall < 0 || s.d[k] <= s.d[overall]) overall = k;
       }
       next[k] = nx;
       worst[k] = w;
     }
-    s.loss.set(key, (ix = { next, worst }));
+    s.loss.set(key, (ix = { next, worst, overall }));
   }
   return ix;
 }
@@ -115,10 +126,10 @@ const point = (s: PairSeries, k: number): Closest => {
 export function closestEver(s: PairSeries): Closest {
   return point(s, s.closest[0]);
 }
-/** The worst of the pair's losses of these minima over that time: the
+/** The worst of ALL the pair's losses of these minima over that time: the
  *  smallest distance while both are infringed. Null if there is no loss. */
 export function worstLoss(s: PairSeries, latSep: number, vertSep: number): Closest | null {
-  const w = lossIndex(s, latSep, vertSep).worst[0];
+  const w = lossIndex(s, latSep, vertSep).overall;
   return w < 0 ? null : { d: s.d[w], dAlt: s.dAlt[w], t: s.t0 + w * STEP };
 }
 
@@ -148,10 +159,13 @@ export function measureAt(
     const ix = lossIndex(s, sep.latSep, sep.vertSep),
       near = Math.min(n - 1, Math.max(0, Math.round((t - s.t0) / STEP)));
     out.lost = s.d[near] < sep.latSep && s.dAlt[near] < sep.vertSep;
-    if (ix.next[k] >= 0) {
-      const w = ix.worst[k];
+    // while lost, the loss in progress — from the sample that says so, which
+    // can be the one just behind now — else the next one ahead
+    const from = out.lost ? Math.min(near, k) : k;
+    if (ix.next[from] >= 0) {
+      const w = ix.worst[from];
       out.loss = {
-        at: s.t0 + ix.next[k] * STEP,
+        at: s.t0 + ix.next[from] * STEP,
         worst: { d: s.d[w], dAlt: s.dAlt[w], t: s.t0 + w * STEP },
       };
     }
