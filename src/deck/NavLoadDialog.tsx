@@ -126,6 +126,8 @@ export function NavLoadDialog({ ask, onClose }: { ask: NavAsk; onClose: () => vo
           role="region"
           aria-label="What MERGE and REPLACE would do"
           className="min-h-0 overflow-auto px-4 py-3.5 flex flex-col gap-3 text-[12px] text-tx3 leading-snug"
+          // the region runs edge to edge in a box that clips: its focus ring goes inside
+          style={{ outlineOffset: -2, borderRadius: 0 }}
           data-nav-ask-body
         >
           <p>

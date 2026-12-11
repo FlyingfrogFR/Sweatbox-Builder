@@ -63,6 +63,38 @@ import { PreviewTray } from "./trays/PreviewTray";
 
 export type TrayId = "setup" | "pool" | "build" | "preview" | null;
 
+const SCT_KEYS = [KEYS.waypoints, KEYS.airports, KEYS.runways];
+const ESE_KEYS = [KEYS.positions, KEYS.stars, KEYS.copx, KEYS.firBounds, KEYS.gates];
+const NAV_KEYS = new Set([...SCT_KEYS, ...ESE_KEYS, KEYS.navMeta]);
+
+/** Navdata is stored whole or not at all. The values that shrink are written
+ *  before the ones that grow, so the store never holds more on the way than it
+ *  does before or after — a set that fits is not refused half-way. When a
+ *  write is refused all the same (storage full), what was written is put back
+ *  and false comes back: the store is as it was. */
+function storeTogether(writes: [string, any][]): boolean {
+  const plan = writes
+    .map(([k, v]) => {
+      const was = storage.raw(k);
+      return { k, v, was, grows: storedChars(v) - (was || "").length };
+    })
+    .sort((a, b) => a.grows - b.grows);
+  const done: typeof plan = [];
+  for (const w of plan) {
+    if (!storage.set(w.k, w.v)) break;
+    done.push(w);
+  }
+  if (done.length === plan.length) return true;
+  for (const w of done.reverse()) {
+    if (w.was === null) storage.del(w.k);
+    else
+      try {
+        storage.set(w.k, JSON.parse(w.was));
+      } catch {}
+  }
+  return false;
+}
+
 export default function DeckApp() {
   const { theme, toggle } = useTheme();
   const { toasts, toast } = useToasts();
@@ -117,6 +149,26 @@ export default function DeckApp() {
   // renders must not each start from the same, older navMeta.
   const navMetaRef = useRef<any>(navMeta);
   navMetaRef.current = navMeta;
+  /** sb:meta as it may be stored while `writing` is being written: a kind
+   *  whose last load was refused (its lists are in memory only) keeps the file
+   *  names and time that are on disk, so sb:meta never names files whose
+   *  lists were not stored with it. */
+  const metaToStore = (m: any, writing: string[]) => {
+    const unsaved = (keys: string[]) =>
+      keys.some((k) => refusedKeys.current.has(k) && !writing.includes(k));
+    const fromDisk = [
+      ...(unsaved(SCT_KEYS) ? ["sctAt", "sctFiles"] : []),
+      ...(unsaved(ESE_KEYS) ? ["eseAt", "eseFiles"] : []),
+    ];
+    if (!fromDisk.length) return m;
+    const disk = storage.get(KEYS.navMeta) || {};
+    const out = { ...m };
+    for (const f of fromDisk) {
+      if (f in disk) out[f] = disk[f];
+      else delete out[f];
+    }
+    return out;
+  };
   const [loaded, setLoaded] = useState(false);
   const [navAirac, setNavAirac] = useState("");
   const [poolAirac, setPoolAirac] = useState("");
@@ -309,7 +361,7 @@ export default function DeckApp() {
   function applyNavBundle(b: any) {
     const put = (k: string, v: any, set: (x: any) => void) => {
       set(v);
-      storage.set(k, v);
+      if (storage.set(k, v)) refusedKeys.current.delete(k);
     };
     put(KEYS.waypoints, b.waypoints || [], setWaypoints);
     put(KEYS.airports, b.airports || [], setAirports);
@@ -881,37 +933,21 @@ export default function DeckApp() {
                 m.eseAt = Date.now();
                 m.eseFiles = n.ese.files || [];
               }
-              writes.push([KEYS.navMeta, m]);
+              const lists = writes.map(([k]) => k);
+              writes.push([KEYS.navMeta, metaToStore(m, lists)]);
               navMetaRef.current = m;
               setNavMeta(m);
-              // Stored whole or not at all. The lists that shrink are written
-              // before the ones that grow, so the store never holds more on
-              // the way than it does before or after — a load that fits is not
-              // refused half-way. When one is refused all the same (storage
-              // full), what was written is put back: after a restart the
-              // navdata is the one from before this load, not a mix of the two
-              // under the new file names. STORAGE FULL is open by then, and
-              // its FREE SPACE writes every one of these keys from memory.
-              const plan = writes
-                .map(([k, v]) => {
-                  const was = storage.raw(k);
-                  return { k, v, was, grows: storedChars(v) - (was || "").length };
-                })
-                .sort((a, b) => a.grows - b.grows);
-              const done: typeof plan = [];
-              for (const w of plan) {
-                if (!storage.set(w.k, w.v)) break;
-                done.push(w);
-              }
-              if (done.length < plan.length) {
-                for (const w of done.reverse()) {
-                  if (w.was === null) storage.del(w.k);
-                  else
-                    try {
-                      storage.set(w.k, JSON.parse(w.was));
-                    } catch {}
-                }
-                for (const w of plan) refusedKeys.current.add(w.k);
+              // Stored whole or not at all (storeTogether). After a refusal
+              // the navdata on disk is the one from before this load, not a
+              // mix of the two under the new file names; every key of the load
+              // counts as unsaved, and FREE SPACE in the STORAGE FULL dialog
+              // that is open by then writes them from memory, again as a set.
+              if (storeTogether(writes)) {
+                for (const k of lists) refusedKeys.current.delete(k);
+              } else {
+                for (const [k] of writes) refusedKeys.current.add(k);
+                // the dialog measured the store in the middle of the write
+                setStorageAlert((a) => a && { ...a, usage: storageUsage() });
               }
             }}
             onResetSct={() => {
@@ -921,9 +957,10 @@ export default function DeckApp() {
               storage.del(KEYS.waypoints);
               storage.del(KEYS.airports);
               storage.del(KEYS.runways);
+              for (const k of SCT_KEYS) refusedKeys.current.delete(k);
               const m = { ...navMeta, sctAt: null, sctFiles: [] };
               setNavMeta(m);
-              storage.set(KEYS.navMeta, m);
+              storage.set(KEYS.navMeta, metaToStore(m, SCT_KEYS));
             }}
             onResetEse={() => {
               setPositions([]);
@@ -936,9 +973,10 @@ export default function DeckApp() {
               storage.del(KEYS.copx);
               storage.del(KEYS.firBounds);
               storage.del(KEYS.gates);
+              for (const k of ESE_KEYS) refusedKeys.current.delete(k);
               const m = { ...navMeta, eseAt: null, eseFiles: [] };
               setNavMeta(m);
-              storage.set(KEYS.navMeta, m);
+              storage.set(KEYS.navMeta, metaToStore(m, ESE_KEYS));
             }}
             onLoadRampAgent={(p: any) => setRampAgent((prev: any) => ({ ...prev, [p.icao]: p }))}
             onLoadRampConfig={setRampConfigState}
@@ -1150,8 +1188,21 @@ export default function DeckApp() {
             const failed: string[] = [];
             if (!slots.writeSlot(slotNameRef.current, scenarioRef.current))
               failed.push(slotNameRef.current);
-            for (const k of [...refusedKeys.current])
-              if (live[k] && !storage.set(k, live[k]())) failed.push(k.replace(/^sb:/, ""));
+            const refused = [...refusedKeys.current];
+            // Navdata goes in as it was loaded, whole or not at all: every
+            // refused list with the sb:meta that names their files.
+            const nav = [...new Set([...refused.filter((k) => NAV_KEYS.has(k)), KEYS.navMeta])];
+            let navTried = false;
+            for (const k of refused) {
+              if (!NAV_KEYS.has(k)) {
+                if (live[k] && !storage.set(k, live[k]())) failed.push(k.replace(/^sb:/, ""));
+              } else if (!navTried) {
+                navTried = true;
+                if (storeTogether(nav.map((n) => [n, live[n]()])))
+                  for (const n of nav) refusedKeys.current.delete(n);
+                else failed.push("the navdata");
+              }
+            }
             setSlotList(slots.listSlots());
             if (!failed.length) {
               refusedKeys.current.clear();

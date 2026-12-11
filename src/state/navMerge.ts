@@ -56,6 +56,9 @@ export interface SctStats {
   /** The same two lists for airports. */
   airportsElsewhere: string[];
   airportsBetween: string[];
+  /** Loaded fix and airport names the new files give at the loaded place but
+   *  not letter for letter: another type, or a place within SAME_PLACE_NM. */
+  altered: string[];
   /** Loaded runways ("LFAA 09/27") the new files give other ends or headings. */
   runwaysChanged: string[];
 }
@@ -140,6 +143,7 @@ function addNamed(base: any[], add: any[]) {
   }
   const list = base.slice();
   const elsewhere: string[] = [];
+  const altered: string[] = [];
   const told = new Set<string>();
   let already = 0;
   for (const x of add) {
@@ -157,9 +161,16 @@ function addNamed(base: any[], add: any[]) {
     if (far) {
       told.add(k);
       elsewhere.push(k);
+      continue;
+    }
+    // at the loaded place, but is it the loaded entry?
+    const j = JSON.stringify(x);
+    if (there.every((o) => JSON.stringify(o) !== j)) {
+      told.add(k);
+      altered.push(k);
     }
   }
-  return { list, count: count(base.length, list.length, already), elsewhere };
+  return { list, count: count(base.length, list.length, already), elsewhere, altered };
 }
 
 const runwayKey = (r: any) => `${up(r?.airport)}|${up(r?.ident1)}|${up(r?.ident2)}`;
@@ -211,6 +222,7 @@ export function mergeSct(base: SctData, add: SctData): { data: SctData; stats: S
       between: [],
       airportsElsewhere: s.a.elsewhere,
       airportsBetween: [],
+      altered: [...s.w.altered, ...s.a.altered],
       runwaysChanged: s.r.changed.map(runwayLabel),
     },
   };
@@ -246,8 +258,12 @@ export function mergeSct(base: SctData, add: SctData): { data: SctData; stats: S
 // numbers; its band can only widen. That is exact for the readers: the
 // crossing scan (firstBoundaryHit) looks at ends and band only, never at
 // direction; insideFir counts a line once per sector number it carries,
-// whichever way it runs. And the outline comes out the same whichever of two
-// packages was loaded first.
+// whichever way it runs. Whichever of two packages was loaded first, "inside"
+// and the lines to cross at a level come out the same. The NUMBER of stored
+// lines can differ by a few — a file that writes one side on two lines keeps
+// both when it is loaded first and has them folded into the loaded line when
+// it comes second; bands that are apart, or a third package, do the same — and
+// the direction reference with it (30 m on the real packages).
 const endsKey = (sg: number[]) => {
   const a = `${sg[0]},${sg[1]}`,
     b = `${sg[2]},${sg[3]}`;
@@ -460,6 +476,10 @@ export function combineSct(base: SctData, files: SctData[]): { data: SctData; st
       between: fixes.filter((n) => !loadedFix.has(n)),
       airportsElsewhere: apts.filter((n) => loadedApt.has(n)),
       airportsBetween: apts.filter((n) => !loadedApt.has(n)),
+      altered: [
+        ...uniq(steps.flatMap((s) => s.w.altered)).filter((n) => loadedFix.has(n)),
+        ...uniq(steps.flatMap((s) => s.a.altered)).filter((n) => loadedApt.has(n)),
+      ],
       runwaysChanged: uniq(steps.flatMap((s) => s.r.changed))
         .filter((k) => loadedRwy.has(k))
         .map(runwayLabel),
@@ -522,17 +542,24 @@ export function combineEse(base: EseData, files: EseData[]): { data: EseData; st
 }
 
 // ---------- what the deck says before it merges ----------
-/** ESE data stored by a version before 7.12.0: its FIR lines carry no sector
- *  numbers, or its COPX no climb levels. Nothing can add those afterwards, and
- *  the readers take ANY new-shape entry as proof that all of it is new (the
- *  "parsed by an older version" hints go, "inside the FIR" is then judged on
- *  whatever part a merge brought) — so such data is replaced, never merged
- *  into. The two tests are the readers' own (routeCheck, RuleEditorSection). */
-export function oldEse(d: Partial<EseData> | null | undefined): boolean {
-  const lines = Object.values(d?.firBounds || {}).flat();
-  if (lines.length && !lines.some((sg) => Array.isArray(sg) && sg.length > 6)) return true;
+/** ESE data stored by a version before 7.12.0, and what shows it: its COPX
+ *  carry no climb levels ("copx") or, where it holds no COPX at all, no FIR
+ *  line carries a sector number ("lines"). Nothing can add those afterwards,
+ *  and the readers take ANY new-shape entry as proof that all of it is new
+ *  (the "parsed by an older version" hints go, "inside the FIR" is then judged
+ *  on whatever part a merge brought) — so such data is replaced, never merged
+ *  into.
+ *
+ *  The COPX decide when there are any: lines and COPX come from one parse, a
+ *  parse since 7.12.0 gives every COPX the key, and its lines can still be
+ *  without numbers — a file whose every sector is open (a circle in the
+ *  border) has only such lines. Without COPX the lines are all there is to go
+ *  by, and "lines" then says what is seen, not when it was stored. */
+export function oldEse(d: Partial<EseData> | null | undefined): false | "copx" | "lines" {
   const copx = d?.copx || [];
-  return copx.length > 0 && !copx.some((c) => c && "climbLevel" in c);
+  if (copx.length) return copx.some((c) => c && "climbLevel" in c) ? false : "copx";
+  const lines = Object.values(d?.firBounds || {}).flat();
+  return lines.length && !lines.some((sg) => Array.isArray(sg) && sg.length > 6) ? "lines" : false;
 }
 
 /** The STARs that run through one of these fix names, and their airports. */

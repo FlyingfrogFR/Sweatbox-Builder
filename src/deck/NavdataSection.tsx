@@ -438,8 +438,22 @@ export function NavdataSection({
       toast(esc(left.join(" · ")) || "Nothing to load", "warn");
       return settled(false);
     }
-    const sct = got.filter((g) => g.kind === "sct");
-    const ese = got.filter((g) => g.kind === "ese");
+    // Among the files of one load the first one wins a name. A picker lists
+    // files in an order of its own, so the ones that are loaded already go
+    // first, in the order they were loaded: a package refreshed by REPLACE
+    // keeps the names it won when it was loaded first.
+    const loadedSct = listOf(navMeta?.sctFiles);
+    const loadedEse = listOf(navMeta?.eseFiles);
+    const inLoadedOrder = (kind: NavKind, loaded: string[]) => {
+      const at = (g: NavFile) => (loaded.includes(g.name) ? loaded.indexOf(g.name) : loaded.length);
+      return got
+        .filter((g) => g.kind === kind)
+        .map((g, i) => ({ g, i }))
+        .sort((a, b) => at(a.g) - at(b.g) || a.i - b.i)
+        .map((x) => x.g);
+    };
+    const sct = inLoadedOrder("sct", loadedSct);
+    const ese = inLoadedOrder("ese", loadedEse);
     const inWay = [sct.length && sctLoaded ? "Sector" : "", ese.length && eseLoaded ? "ESE" : ""]
       .filter(Boolean)
       .join(" and ");
@@ -510,7 +524,11 @@ export function NavdataSection({
     const stale = ese.length > 0 && eseLoaded && oldEse({ copx, firBounds: firBounds || {} });
     if (stale)
       notes.push(
-        `The loaded ESE data was stored by a version of the app before 7.12.0: its FIR lines carry no sector numbers and its COPX no climb levels. New data cannot be merged into it without mixing the two, so MERGE is off. REPLACE with every .ese you want loaded, picked together.${
+        `${
+          stale === "copx"
+            ? "The loaded ESE data was stored by a version of the app before 7.12.0: its COPX carry no climb levels."
+            : "No loaded FIR line carries a sector number, as in ESE data stored by a version of the app before 7.12.0."
+        } New data cannot be merged into it without mixing the two, so MERGE is off. REPLACE with every .ese you want loaded, picked together.${
           sct.length && sctLoaded
             ? ` To merge the sector ${sctFiles}, load ${sct.length === 1 ? "it" : "them"} on ${sct.length === 1 ? "its" : "their"} own.`
             : ""
@@ -527,8 +545,8 @@ export function NavdataSection({
       notes.push(
         `${plural(clash.length, "fix name")} ${is(clash.length)} at another place in the new ${sctFiles} (${shown(clash)}). MERGE keeps the loaded fix of a name, whatever its type; a sector file does the same within itself for procedure points such as 20LOC, which repeat from airport to airport. ${
           through.count
-            ? `${plural(through.count, "new STAR")} (${shown(through.airports)}) ${through.count === 1 ? "runs" : "run"} through such a name and will follow the loaded place.`
-            : "Procedures of the new package that run through such a name will follow the loaded place."
+            ? `${plural(through.count, "new STAR")} (${shown(through.airports)}) ${through.count === 1 ? "runs" : "run"} through such a name and ${stale ? "would" : "will"} follow the loaded place.`
+            : `Procedures of the new package that run through such a name ${stale ? "would" : "will"} follow the loaded place.`
         } The package loaded first wins: load first the one whose procedures matter most.`,
       );
     }
@@ -570,9 +588,7 @@ export function NavdataSection({
         `${shown(joined, 8)} ${is(joined.length)} outlined in both. MERGE keeps both outlines: a point is inside the FIR when either file puts it inside.`,
       );
     // A file of a name that is already loaded (as that kind) is most likely a newer copy.
-    const loadedSct = listOf(navMeta?.sctFiles);
-    const loadedEse = listOf(navMeta?.eseFiles);
-    const again = got
+    const again = [...sct, ...ese]
       .filter(
         (g) => g.name !== PASTED && (g.kind === "sct" ? loadedSct : loadedEse).includes(g.name),
       )
@@ -580,22 +596,31 @@ export function NavdataSection({
     // (a FIR outlined for the first time shows in its row; one that grew is in `joined`)
     const nothingNew = rows.every((x) => x.merge === x.now) && !joined.length;
     const differs = clash.length + aptClash.length + rwys.length + poss.length;
+    // (at the loaded place, yet not the loaded entry letter for letter)
+    const altered = m.sct ? m.sct.stats.altered.length : 0;
+    const version = one ? "this file's" : "these files'";
     if (nothingNew && !stale)
       notes.push(
         differs
-          ? `MERGE would add nothing: every entry of ${these} is loaded already under its name, though not every one with the same details (see above). REPLACE takes ${one ? "this file's" : "these files'"} version.`
-          : `Everything in ${these} is already loaded: MERGE would change nothing.`,
+          ? `MERGE would add nothing: every entry of ${these} is loaded already under its name, though not every one with the same details (see above). REPLACE takes ${version} version.`
+          : altered
+            ? `MERGE would add nothing: every entry of ${these} is loaded already under its name, ${altered} of them with a small difference (the type, or a place less than 0.05 NM away). REPLACE takes ${version} version.`
+            : `Everything in ${these} is already loaded: MERGE would change nothing.`,
       );
+    const refresh =
+      "To refresh a package, pick every file you want loaded together and REPLACE: files that are loaded now are taken in the order they were loaded, so the package that won a name before wins it again.";
     if (again.length && !stale)
       notes.push(
         nothingNew
-          ? `${shown(again, 4)} ${is(again.length)} in the loaded list already. To refresh a package, pick every file you want loaded together and REPLACE.`
-          : `${shown(again, 4)} ${is(again.length)} in the loaded list already. MERGE adds what ${again.length === 1 ? "this copy has" : "these copies have"} new and keeps everything of the old ${again.length === 1 ? "one" : "ones"}, entries withdrawn since included. To refresh a package, pick every file you want loaded together and REPLACE.`,
+          ? `${shown(again, 4)} ${is(again.length)} in the loaded list already. ${refresh}`
+          : `${shown(again, 4)} ${is(again.length)} in the loaded list already. MERGE adds what ${again.length === 1 ? "this copy has" : "these copies have"} new and keeps everything of the old ${again.length === 1 ? "one" : "ones"}, entries withdrawn since included. ${refresh}`,
       );
     const noMerge = stale
-      ? "The loaded ESE data is from before 7.12.0: it can only be replaced"
+      ? stale === "copx"
+        ? "The loaded ESE data is from before 7.12.0: it can only be replaced"
+        : "No loaded FIR line carries a sector number: the ESE data can only be replaced"
       : nothingNew
-        ? `Nothing to add: every entry of ${these} is loaded`
+        ? "Nothing to add: MERGE would change nothing"
         : undefined;
 
     // What REPLACE takes away besides: loaded files that are not among the ones picked.
@@ -638,7 +663,7 @@ export function NavdataSection({
       done: new Promise<boolean>((done) =>
         onAskNav({
           what: `${inWay} data`,
-          files: got.map((g) => ({
+          files: [...sct, ...ese].map((g) => ({
             name: g.name,
             holds: g.kind === "sct" ? sctHolds(g.data) : eseHolds(g.data),
           })),

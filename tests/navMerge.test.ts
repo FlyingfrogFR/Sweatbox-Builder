@@ -284,6 +284,72 @@ describe("mergeSct — what is loaded stays", () => {
     expect(data.runways.filter((r) => r.airport === "LFAA").length).toBe(2); // A's own pair
     expect(data.runways.filter((r) => r.airport === "LFBA").length).toBe(2); // as B wrote it
   });
+  it("the same place, in miles: a second of arc is, a quarter of a mile is not", () => {
+    const base = {
+      waypoints: [{ name: "PT", lat: 48, lon: 2, type: "FIXES" }],
+      airports: [],
+      runways: [],
+    };
+    const at = (dLat: number, dLon: number) =>
+      mergeSct(base, {
+        waypoints: [{ name: "PT", lat: 48 + dLat, lon: 2 + dLon, type: "FIXES" }],
+        airports: [],
+        runways: [],
+      }).stats.elsewhere;
+    const sec = 1 / 3600;
+    for (const [a, b] of [
+      [sec, 0],
+      [-sec, 0],
+      [0, sec],
+      [0, -sec],
+      [sec, sec],
+    ])
+      expect([a, b, at(a, b)]).toEqual([a, b, []]);
+    expect(at(0.25 / 60, 0)).toEqual(["PT"]);
+    // east-west miles are shorter in degrees up here: 0.04 NM due east is the same place…
+    const east = (nm: number) => nm / (60 * Math.cos((48 * Math.PI) / 180));
+    expect(at(0, east(0.04))).toEqual([]);
+    expect(at(0, -east(0.04))).toEqual([]);
+    // …and 0.07 NM is not
+    expect(at(0, east(0.07))).toEqual(["PT"]);
+  });
+  it("names and runway ends are the same name whatever their case", () => {
+    // (the parser upper-cases names; navdata stored long ago, or a bundle, may not have)
+    const loaded: SctData = {
+      waypoints: [{ name: "alpha", lat: 48, lon: 2, type: "FIXES" }],
+      airports: [{ name: "lfaa", lat: 48, lon: 2, type: "AIRPORT" }],
+      runways: [{ airport: "lfaa", ident1: "09l", ident2: "27r" }],
+    };
+    const file: SctData = {
+      waypoints: [{ name: "ALPHA", lat: 40, lon: 2, type: "FIXES" }],
+      airports: [{ name: "LFAA", lat: 40, lon: 2, type: "AIRPORT" }],
+      runways: [{ airport: "LFAA", ident1: "09L", ident2: "27R" }],
+    };
+    const r = combineSct(loaded, [file]);
+    expect(r.data).toEqual(loaded);
+    expect(r.stats.elsewhere).toEqual(["ALPHA"]);
+    expect(r.stats.airportsElsewhere).toEqual(["LFAA"]);
+    expect(r.stats.runways).toEqual({ before: 1, added: 0, already: 1, total: 1 });
+  });
+  it("a loaded name at two places: a new fix is elsewhere only when it is at neither", () => {
+    const base = {
+      waypoints: [
+        { name: "CF27", lat: 48, lon: 2, type: "VOR" },
+        { name: "CF27", lat: 44, lon: 0, type: "FIXES" },
+      ],
+      airports: [],
+      runways: [],
+    };
+    const at = (lat: number, lon: number) =>
+      mergeSct(base, {
+        waypoints: [{ name: "CF27", lat, lon, type: "FIXES" }],
+        airports: [],
+        runways: [],
+      }).stats.elsewhere;
+    expect(at(48, 2)).toEqual([]);
+    expect(at(44, 0)).toEqual([]);
+    expect(at(46, 1)).toEqual(["CF27"]);
+  });
   it("the same-place limit", () => {
     const base = {
       waypoints: [{ name: "PT", lat: 48, lon: 2, type: "FIXES" }],
@@ -652,6 +718,36 @@ describe("mergeFir — what the loaded outline already has is not stored again",
     expect(mergeFir(two, [[48, 2, 49, 2, 19500, 30000]])).toEqual({ segs: two, grew: false });
   });
 
+  it("lines without a level band (navdata saved long ago) are matched whole", () => {
+    const old = [[48, 2, 49, 2]];
+    expect(mergeFir(old, [[48, 2, 49, 2]])).toEqual({ segs: old, grew: false });
+    expect(mergeFir(old, [[49, 2, 49, 3]])).toEqual({ segs: [...old, [49, 2, 49, 3]], grew: true });
+  });
+  it("a line widened by one new line is the loaded line for the next one", () => {
+    const base = [[48, 2, 49, 2, 0, 10000, 0]];
+    const r = mergeFir(base, [
+      [48, 2, 49, 2, 10000, 20000],
+      [49, 2, 48, 2, 20000, 30000], // meets the band only once the first has widened it
+    ]);
+    expect(r).toEqual({ segs: [[48, 2, 49, 2, 0, 30000, 0]], grew: true });
+  });
+  it("a new sector with a loaded sector's sides and one of them twice is another sector", () => {
+    const base = sq(48, 2, 49, 3, 0, 66000, 0);
+    const add = [...sq(48, 2, 49, 3, 0, 66000, 0), [48, 2, 49, 2, 0, 66000, 0]];
+    const m = mergeFir(base, add);
+    expect(m.segs.length).toBe(4); // no line is stored twice
+    let onlyNew = 0;
+    for (let lat = 46.75; lat < 51; lat += 0.5)
+      for (let lon = -0.25; lon < 6; lon += 0.5) {
+        const p = { lat, lon };
+        const [a, b] = [insideFir(p, base), insideFir(p, add)];
+        if (b && !a) onlyNew++;
+        expect([lat, lon, insideFir(p, m.segs)]).toEqual([lat, lon, a || b]);
+      }
+    // the doubled side does change where "inside" is: the merge must not drop that sector
+    expect(onlyNew).toBeGreaterThan(0);
+  });
+
   // Made-up line soups: whatever the files hold, the three readers get from the
   // merged outline what they get from the two files side by side.
   it("holds for any pair of outlines (seeded)", () => {
@@ -705,13 +801,19 @@ describe("mergeFir — what the loaded outline already has is not stored again",
         expect(now.slice(6, sg.length)).toEqual(sg.slice(6));
         expect(now[4] <= sg[4] && sg[5] <= now[5]).toBe(true);
       });
+      // the other load order stores other lines at times, yet reads the same
+      const w = mergeFir(b, a);
       for (let lat = 46.5; lat < 52; lat += 0.5)
         for (let lon = 0.5; lon < 6; lon += 0.5) {
           const p = { lat, lon };
-          if (insideFir(p, m.segs) !== (insideFir(p, a) || insideFir(p, b)))
+          const either = insideFir(p, a) || insideFir(p, b);
+          if (insideFir(p, m.segs) !== either || insideFir(p, w.segs) !== either)
             throw new Error(`inside differs at ${lat},${lon} in run ${t}`);
         }
-      for (const ft of levels) expect(linesAt(m.segs, ft)).toEqual(linesAt([...a, ...b], ft));
+      for (const ft of levels) {
+        expect(linesAt(m.segs, ft)).toEqual(linesAt([...a, ...b], ft));
+        expect(linesAt(w.segs, ft)).toEqual(linesAt(m.segs, ft));
+      }
       expect(mergeFir(m.segs, b).grew).toBe(false);
       expect(mergeFir(m.segs, a).grew).toBe(false);
       expect(m.grew).toBe(JSON.stringify(m.segs) !== JSON.stringify(a));
@@ -882,6 +984,55 @@ describe("keys: every part of a key counts", () => {
   });
 });
 
+describe("keys, one field at a time", () => {
+  it("COPX: any one of its fourteen fields makes another COPX", () => {
+    const [c] = (
+      parseESE(
+        eseText({
+          airspace: [
+            "FIR_COPX:LFAA:*:ALPHA:BRAVO:*:LFFF·A·000·195:LFEE·E·195·660:FL150:FL130:ALPHA",
+          ],
+        }),
+      ) as EseData
+    ).copx;
+    const other: Record<string, any> = {
+      fix: "ZULU",
+      level: 1,
+      destApt: "LFZZ",
+      depApt: "LFZZ",
+      nextFix: "ZULU",
+      climbLevel: 1,
+      descendLevel: 1,
+      kind: "copx",
+      fromFir: "LFZZ",
+      toFir: "LFZZ",
+      fromLower: 1,
+      fromUpper: 1,
+      toLower: 1,
+      toUpper: 1,
+    };
+    // the parser's fields, all of them, each with a value the entry does not have
+    expect(Object.keys(other).sort()).toEqual(Object.keys(c).sort());
+    for (const f of Object.keys(other)) expect([f, c[f] === other[f]]).toEqual([f, false]);
+    for (const f of Object.keys(other)) {
+      const r = mergeEse(
+        { ...emptyEse(), copx: [c] },
+        { ...emptyEse(), copx: [{ ...c }, { ...c, [f]: other[f] }] },
+      );
+      expect([f, r.stats.copx]).toEqual([f, { before: 1, added: 1, already: 1, total: 2 }]);
+    }
+  });
+  it("gates: a gate moved in longitude only is another gate", () => {
+    const base = parseESE(eseText({ gates: [gate("LFAA", "A1", 48.1, 2.1)] })) as EseData;
+    const add = parseESE(
+      eseText({ gates: [gate("LFAA", "A1", 48.1, 2.1), gate("LFAA", "A1", 48.1, 2.2)] }),
+    ) as EseData;
+    const r = mergeEse(base, add);
+    expect(r.stats.gates).toEqual({ before: 1, added: 1, already: 1, total: 2 });
+    expect(r.data.gates.map((g) => g.lon.toFixed(1))).toEqual(["2.1", "2.2"]);
+  });
+});
+
 describe("what differs from loaded data, and what differs between the new files", () => {
   const wp = (name: string, lat: number, lon: number) => ({ name, lat, lon, type: "FIXES" });
   const apt = (name: string, lat: number, lon: number) => ({ name, lat, lon, type: "AIRPORT" });
@@ -930,6 +1081,89 @@ describe("what differs from loaded data, and what differs between the new files"
     // two new files that disagree on a runway nobody had loaded: not "loaded with other details"
     expect(combineSct(emptySct(), [same, moved]).stats.runwaysChanged).toEqual([]);
   });
+  it("a batch names a loaded runway or position that ANY of its files changes, once", () => {
+    const loaded = parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27")] }));
+    const same = parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27")] }));
+    const moved = parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27", 48.3, 2.4)] }));
+    const twice = parseSectorFile(
+      sctText({
+        runways: [rwy("LFAA", "09", "27", 48.3, 2.4), rwy("LFAA", "09", "27", 48.6, 2.4)],
+      }),
+    );
+    // the first file alone differs, the last one is the loaded runway again
+    expect(combineSct(loaded, [moved, same]).stats.runwaysChanged).toEqual(["LFAA 09/27"]);
+    expect(combineSct(loaded, [same, moved]).stats.runwaysChanged).toEqual(["LFAA 09/27"]);
+    // one file that has the runway twice, both unlike the loaded one: named once
+    expect(mergeSct(loaded, twice).stats.runwaysChanged).toEqual(["LFAA 09/27"]);
+
+    const pos1 = parseESE(eseText({ positions: [position("LFFF_CTR", "128.100")] })) as EseData;
+    const renamed = parseESE(
+      eseText({ positions: ["LFFF_CTR:Paris Control:128.100:XX:X:LFXX:CTR:-:-:0000:0000"] }),
+    ) as EseData;
+    expect(combineEse(pos1, [renamed, clone(pos1)]).stats.positionsChanged).toEqual(["LFFF_CTR"]);
+    expect(combineEse(pos1, [clone(pos1), renamed]).stats.positionsChanged).toEqual(["LFFF_CTR"]);
+    expect(combineEse(pos1, [renamed, clone(renamed)]).stats.positionsChanged).toEqual([
+      "LFFF_CTR",
+    ]);
+  });
+  it("a runway loaded twice with other details: a new one is changed only when it is neither", () => {
+    const both = parseSectorFile(
+      sctText({ runways: [rwy("LFAA", "09", "27"), rwy("LFAA", "09", "27", 48.3, 2.4)] }),
+    );
+    const second = parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27", 48.3, 2.4)] }));
+    const third = parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27", 48.6, 2.4)] }));
+    expect(both.runways.length).toBe(2);
+    expect(mergeSct(both, second).stats.runwaysChanged).toEqual([]);
+    expect(mergeSct(both, third).stats.runwaysChanged).toEqual(["LFAA 09/27"]);
+  });
+  it("a loaded name at the loaded place, but not the loaded entry letter for letter, is told apart", () => {
+    const wpt = (name: string, lat: number, lon: number, type = "FIXES") => ({
+      name,
+      lat,
+      lon,
+      type,
+    });
+    const loaded: SctData = {
+      waypoints: [wpt("TGO", 48, 2, "VOR"), wpt("KILOA", 47, 1), wpt("SAMEE", 46, 1)],
+      airports: [apt("LFAA", 48, 2)],
+      runways: [],
+    };
+    const file: SctData = {
+      waypoints: [
+        wpt("TGO", 48, 2, "NDB"), // another type at the place
+        wpt("KILOA", 47 + 0.03 / 60, 1), // 0.03 NM off: the same fix by the rule, not the same entry
+        wpt("SAMEE", 46, 1), // the loaded entry
+        wpt("LOADD", 40, 2), // not loaded: new
+      ],
+      airports: [apt("LFAA", 48 + 0.02 / 60, 2)],
+      runways: [],
+    };
+    const r = mergeSct(loaded, file);
+    expect(r.stats.elsewhere).toEqual([]);
+    expect(r.stats.altered).toEqual(["TGO", "KILOA", "LFAA"]);
+    expect(r.data.waypoints.slice(0, 3)).toEqual(loaded.waypoints); // what is loaded stays
+    // a fix at another place is "elsewhere", never both
+    const far = mergeSct(loaded, { ...emptySct(), waypoints: [wpt("TGO", 40, 2, "NDB")] });
+    expect([far.stats.elsewhere, far.stats.altered]).toEqual([["TGO"], []]);
+    // the file again changes nothing and differs in nothing
+    expect(mergeSct(loaded, clone(loaded)).stats.altered).toEqual([]);
+    // a loaded name with two entries: the new one is one of them
+    const two: SctData = { ...loaded, waypoints: [...loaded.waypoints, wpt("TGO", 48, 2, "NDB")] };
+    expect(mergeSct(two, file).stats.altered).toEqual(["KILOA", "LFAA"]);
+    // in a batch: against loaded data only, each name once
+    expect(combineSct(loaded, [file, file]).stats.altered).toEqual(["TGO", "KILOA", "LFAA"]);
+    expect(combineSct(loaded, [file, clone(loaded)]).stats.altered).toEqual([
+      "TGO",
+      "KILOA",
+      "LFAA",
+    ]);
+    expect(combineSct(loaded, [clone(loaded), file]).stats.altered).toEqual([
+      "TGO",
+      "KILOA",
+      "LFAA",
+    ]);
+    expect(combineSct(emptySct(), [loaded, file]).stats.altered).toEqual([]);
+  });
   it("a loaded position the new file gives another name is named", () => {
     const loaded = parseESE(eseText({ positions: [position("LFFF_CTR", "128.100")] })) as EseData;
     const renamed = parseESE(
@@ -943,22 +1177,73 @@ describe("what differs from loaded data, and what differs between the new files"
   });
 });
 
+// A file parsed today in which no sector is closed: a traced line and a circle.
+const OPEN_ESE = (withCopx: boolean) =>
+  parseESE(
+    eseText({
+      positions: [position("LFKK_APP", "121.100")],
+      airspace: [
+        "SECTORLINE:K1",
+        `COORD:${dms(42, "N", "S", 3)}:${dms(9, "E", "W", 3)}`,
+        `COORD:${dms(42.5, "N", "S", 3)}:${dms(9, "E", "W", 3)}`,
+        "CIRCLE_SECTORLINE:K2:LFKK:20",
+        "SECTOR:LFKK·TMA·000·195:00000:19500",
+        "OWNER:XX",
+        "BORDER:K1:K2",
+        ...(withCopx ? [copx("ALPHA", "LFKK·TMA·000·195", "LFMM·M·000·195", "FL150")] : []),
+      ],
+    }),
+  ) as EseData;
+
 describe("oldEse — ESE data stored before 7.12.0", () => {
-  it("is told by FIR lines without sector numbers, or COPX without climb levels", () => {
+  const keyless = (d: EseData) => {
+    d.copx = d.copx.map(({ climbLevel, descendLevel, nextFix, ...c }: any) => c);
+    return d;
+  };
+  const unnumbered = (d: EseData, n = 6) => {
+    for (const f of Object.keys(d.firBounds))
+      d.firBounds[f] = d.firBounds[f].map((sg) => sg.slice(0, n));
+    return d;
+  };
+  it("is told by COPX without climb levels, whatever the lines look like", () => {
     const now = A_ESE();
     expect(oldEse(now)).toBe(false);
     expect(oldEse(clone(now))).toBe(false); // after storage too
-    const lines = clone(now);
-    for (const f of Object.keys(lines.firBounds))
-      lines.firBounds[f] = lines.firBounds[f].map((sg) => sg.slice(0, 6));
-    expect(oldEse(lines)).toBe(true);
-    const older = clone(now);
-    for (const f of Object.keys(older.firBounds))
-      older.firBounds[f] = older.firBounds[f].map((sg) => sg.slice(0, 4));
-    expect(oldEse(older)).toBe(true);
-    const levels = clone(now);
-    levels.copx = levels.copx.map(({ climbLevel, descendLevel, nextFix, ...c }: any) => c);
-    expect(oldEse(levels)).toBe(true);
+    expect(oldEse(keyless(clone(now)))).toBe("copx");
+    expect(oldEse(unnumbered(keyless(clone(now))))).toBe("copx");
+    expect(oldEse(unnumbered(keyless(clone(now)), 4))).toBe("copx");
+    // one COPX of today's shape is a parse of today's
+    const mixed = keyless(clone(now));
+    mixed.copx.push(now.copx[0]);
+    expect(oldEse(mixed)).toBe(false);
+  });
+  it("without any COPX, by FIR lines of which none carries a sector number", () => {
+    const bare = () => ({ ...clone(A_ESE()), copx: [] }) as EseData;
+    expect(oldEse(bare())).toBe(false);
+    expect(oldEse(unnumbered(bare()))).toBe("lines");
+    expect(oldEse(unnumbered(bare(), 4))).toBe("lines");
+    // a numbered line in ANY FIR is enough: the first FIR alone does not decide
+    const second = unnumbered(bare());
+    second.firBounds.LFEE = bare().firBounds.LFEE;
+    expect(Object.keys(second.firBounds)).toEqual(["LFFF", "LFEE"]);
+    expect(oldEse(second)).toBe(false);
+    const first = unnumbered(bare());
+    first.firBounds.LFFF = bare().firBounds.LFFF;
+    expect(oldEse(first)).toBe(false);
+  });
+  it("a file parsed today whose sectors are all open is not old data", () => {
+    const x = OPEN_ESE(true);
+    // the parser gives an open sector's line no number, and every COPX the key
+    expect(x.firBounds.LFKK.map((sg) => sg.length)).toEqual([6]);
+    expect(x.copx.length).toBe(1);
+    expect("climbLevel" in x.copx[0]).toBe(true);
+    expect(oldEse(x)).toBe(false);
+    expect(oldEse(clone(x))).toBe(false);
+    // with no COPX in it the lines are all there is to go by, and they look the same as old ones
+    expect(oldEse(OPEN_ESE(false))).toBe("lines");
+    // COPX alone, no outline at all
+    expect(oldEse({ ...emptyEse(), copx: x.copx })).toBe(false);
+    expect(oldEse(keyless({ ...emptyEse(), copx: clone(x.copx) }))).toBe("copx");
   });
   it("is not said of data that has neither outlines nor COPX, nor of a file with one open sector", () => {
     expect(oldEse(emptyEse())).toBe(false);
@@ -970,10 +1255,8 @@ describe("oldEse — ESE data stored before 7.12.0", () => {
     expect(a.copx.every((c) => "climbLevel" in c)).toBe(true);
   });
   it("merging into such data is what the deck refuses: the mix would pass for new data", () => {
-    const old = clone(A_ESE());
-    old.firBounds.LFFF = old.firBounds.LFFF.map((sg) => sg.slice(0, 6));
-    old.firBounds.LFEE = old.firBounds.LFEE.map((sg) => sg.slice(0, 6));
-    expect(oldEse(old)).toBe(true);
+    const old = unnumbered(keyless(clone(A_ESE())));
+    expect(oldEse(old)).toBe("copx");
     expect(oldEse(mergeEse(old, B_ESE()).data)).toBe(false);
   });
 });
@@ -986,6 +1269,15 @@ describe("starsThrough — the procedures a clashing name touches", () => {
       count: 2,
       airports: ["LFAA", "LFBA"],
     });
+    // three STARs through the name, two of them of one airport: counted each, the airport named once
+    const three = [
+      { airport: "LFAA", waypoints: ["ALPHA", "X1"] },
+      { airport: "lfaa", waypoints: ["BRAVO", "x1"] },
+      { airport: "LFAB", waypoints: ["X1"] },
+      { airport: "LFAC", waypoints: ["OTHER"] },
+    ];
+    expect(starsThrough(three, ["X1"])).toEqual({ count: 3, airports: ["LFAA", "LFAB"] });
+    expect(starsThrough([{ waypoints: ["X1"] }], ["X1"])).toEqual({ count: 1, airports: [] });
     expect(starsThrough(stars, [])).toEqual({ count: 0, airports: [] });
     expect(starsThrough(stars, ["NOPE"])).toEqual({ count: 0, airports: [] });
     expect(starsThrough(undefined as any, ["X"])).toEqual({ count: 0, airports: [] });
