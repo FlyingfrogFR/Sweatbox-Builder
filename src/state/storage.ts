@@ -63,6 +63,16 @@ export const storage = {
       localStorage.removeItem(k);
     } catch {}
   },
+  /** Put back exactly what raw() gave — the string itself, parsed or not. */
+  restore(k: string, raw: string | null) {
+    try {
+      if (raw === null) localStorage.removeItem(k);
+      else localStorage.setItem(k, raw);
+      return true;
+    } catch {
+      return false;
+    }
+  },
   /** Be told when a write fails. Returns the unsubscribe. */
   onFailure(cb: FailureListener) {
     failureListeners.add(cb);

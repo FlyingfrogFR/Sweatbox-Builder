@@ -22,6 +22,10 @@ import { storage, storageUsage, KEYS } from "../state/storage";
 import {
   combineSct,
   combineEse,
+  mergeSct,
+  keepOrder,
+  sctAgrees,
+  eseAgrees,
   emptySct,
   emptyEse,
   fileList,
@@ -346,7 +350,7 @@ export function NavdataSection({
           ? ` · ${plural(st.elsewhere.length, "fix name")} at another place: the loaded fix stays`
           : "") +
         (st.between.length
-          ? ` · ${plural(st.between.length, "fix name")} at different places in these files: the first one read stays`
+          ? ` · ${plural(st.between.length, "fix name")} at different places in these files: the first one listed stays`
           : "");
       toast(
         intoSct
@@ -438,10 +442,14 @@ export function NavdataSection({
       toast(esc(left.join(" · ")) || "Nothing to load", "warn");
       return settled(false);
     }
-    // Among the files of one load the first one wins a name. A picker lists
-    // files in an order of its own, so the ones that are loaded already go
-    // first, in the order they were loaded: a package refreshed by REPLACE
-    // keeps the names it won when it was loaded first.
+    // Among the files of one load the first one wins a name, a runway, a
+    // position. A picker lists files in an order of its own, so when data is
+    // loaded the order is read from it: the one that leaves the most of what
+    // is loaded as it is (keepOrder) — a package refreshed by REPLACE keeps
+    // the names it won, also when it is in the loaded list as "earlier data"
+    // or comes back under a new file name. Where nothing is at stake, files of
+    // a loaded name go first, in the order they were loaded, then the others
+    // as picked.
     const loadedSct = listOf(navMeta?.sctFiles);
     const loadedEse = listOf(navMeta?.eseFiles);
     const inLoadedOrder = (kind: NavKind, loaded: string[]) => {
@@ -452,8 +460,26 @@ export function NavdataSection({
         .sort((a, b) => at(a.g) - at(b.g) || a.i - b.i)
         .map((x) => x.g);
     };
-    const sct = inLoadedOrder("sct", loadedSct);
-    const ese = inLoadedOrder("ese", loadedEse);
+    const byData = (l: NavFile[], agrees: () => Map<string, boolean>[]) =>
+      l.length > 1 ? keepOrder(agrees()).map((i) => l[i]) : l;
+    const sct0 = inLoadedOrder("sct", loadedSct);
+    const ese0 = inLoadedOrder("ese", loadedEse);
+    const sct = sctLoaded
+      ? byData(sct0, () =>
+          sctAgrees(
+            { waypoints, airports, runways },
+            sct0.map((g) => g.data),
+          ),
+        )
+      : sct0;
+    const ese = eseLoaded
+      ? byData(ese0, () =>
+          eseAgrees(
+            { positions, stars, copx, gates, firBounds: firBounds || {} },
+            ese0.map((g) => g.data),
+          ),
+        )
+      : ese0;
     const inWay = [sct.length && sctLoaded ? "Sector" : "", ese.length && eseLoaded ? "ESE" : ""]
       .filter(Boolean)
       .join(" and ");
@@ -521,7 +547,8 @@ export function NavdataSection({
 
     // ESE data stored before 7.12.0 lacks what the readers go by since, and a
     // merge would make them take the mix for new data: it can only be replaced.
-    const stale = ese.length > 0 && eseLoaded && oldEse({ copx, firBounds: firBounds || {} });
+    const stale =
+      ese.length > 0 && eseLoaded && oldEse({ copx, firBounds: firBounds || {} }, navMeta?.eseGen);
     if (stale)
       notes.push(
         `${
@@ -568,10 +595,26 @@ export function NavdataSection({
             " and ",
           )} ${is(rwys.length + poss.length)} loaded with other details than in the new ${one ? "file" : "files"}: MERGE keeps the loaded ${rwys.length + poss.length === 1 ? "one" : "ones"}.`,
       );
-    // Where the new files disagree among themselves (a REPLACE meets the same).
+    // Where the new files disagree among themselves (a REPLACE meets the
+    // same) — and, for the ones that are loaded now, whether a REPLACE in the
+    // order listed leaves them where they are: counted, not promised.
     const among = r.sct ? namedFirst(r.sct.stats.between) : [];
     const aptAmong = r.sct ? r.sct.stats.airportsBetween : [];
-    if (among.length || aptAmong.length)
+    if (among.length || aptAmong.length) {
+      const upper = (l: any[]) => new Set(l.map((x: any) => String(x?.name ?? "").toUpperCase()));
+      const lw = upper(waypoints);
+      const la = upper(airports);
+      const held = among.filter((n) => lw.has(n)).length + aptAmong.filter((n) => la.has(n)).length;
+      // loaded names the REPLACE result has somewhere else
+      const after =
+        held && r.sct ? mergeSct({ waypoints, airports, runways }, r.sct.data).stats : null;
+      const moving = after
+        ? [
+            ...among.filter((n) => after.elsewhere.includes(n)),
+            ...aptAmong.filter((n) => after.airportsElsewhere.includes(n)),
+          ]
+        : [];
+      const all = held === among.length + aptAmong.length;
       notes.push(
         `${[
           among.length ? `${plural(among.length, "fix name")} (${shown(among)})` : "",
@@ -580,8 +623,21 @@ export function NavdataSection({
           .filter(Boolean)
           .join(
             " and ",
-          )} ${is(among.length + aptAmong.length)} at different places within the new files: of the new files, the first one listed that has the name wins.`,
+          )} ${is(among.length + aptAmong.length)} at different places within the new files: of the new files, the first one listed that has the name wins.${
+          !held
+            ? ""
+            : moving.length
+              ? among.length + aptAmong.length === 1
+                ? " After REPLACE it would not be where it is loaded now."
+                : ` After REPLACE, ${moving.length} of them would not be where ${moving.length === 1 ? "it is" : "they are"} loaded now (${shown(moving)}).`
+              : all
+                ? ` After REPLACE ${held === 1 ? "it is" : "each of them is"} still where it is loaded now.`
+                : held === 1
+                  ? " After REPLACE the one of them that is loaded now stays where it is."
+                  : " After REPLACE those of them that are loaded now stay where they are."
+        }`,
       );
+    }
     const joined = m.ese && !stale ? m.ese.stats.firs.joined : [];
     if (joined.length)
       notes.push(
@@ -607,8 +663,7 @@ export function NavdataSection({
             ? `MERGE would add nothing: every entry of ${these} is loaded already under its name, ${altered} of them with a small difference (the type, or a place less than 0.05 NM away). REPLACE takes ${version} version.`
             : `Everything in ${these} is already loaded: MERGE would change nothing.`,
       );
-    const refresh =
-      "To refresh a package, pick every file you want loaded together and REPLACE: files that are loaded now are taken in the order they were loaded, so the package that won a name before wins it again.";
+    const refresh = "To refresh a package, pick every file you want loaded together and REPLACE.";
     if (again.length && !stale)
       notes.push(
         nothingNew

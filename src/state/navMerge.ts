@@ -132,7 +132,15 @@ function addNew(base: any[], add: any[], key: (x: any) => string, tell = false) 
   return { list, count: count(base.length, list.length, already), changed };
 }
 
-/** The same by NAME, saying which names the new file places somewhere else. */
+/** Letter for letter the same fix or airport (whatever else an entry may carry). */
+const sameEntry = (o: any, x: any) =>
+  up(o?.name) === up(x?.name) && o?.type === x?.type && o?.lat === x?.lat && o?.lon === x?.lon;
+
+/** The same by NAME, saying which names the new file places somewhere else. A
+ *  file can hold a name more than once (the sector parser keeps one per
+ *  section), so a name is judged on every copy: `elsewhere` when any of them
+ *  is far from every loaded fix of the name, `altered` when none is and one of
+ *  them is not a loaded entry letter for letter. */
 function addNamed(base: any[], add: any[]) {
   const have = new Map<string, any[]>();
   for (const x of base) {
@@ -142,9 +150,8 @@ function addNamed(base: any[], add: any[]) {
     else have.set(k, [x]);
   }
   const list = base.slice();
-  const elsewhere: string[] = [];
-  const altered: string[] = [];
-  const told = new Set<string>();
+  const far = new Set<string>();
+  const near = new Set<string>();
   let already = 0;
   for (const x of add) {
     const k = up(x?.name);
@@ -154,23 +161,21 @@ function addNamed(base: any[], add: any[]) {
       continue;
     }
     already++;
-    if (told.has(k)) continue;
-    const far = there.every(
-      (o) => !(distanceNm(+o.lat, +o.lon, +x.lat, +x.lon) <= SAME_PLACE_NM), // NaN counts as far
-    );
-    if (far) {
-      told.add(k);
-      elsewhere.push(k);
-      continue;
-    }
-    // at the loaded place, but is it the loaded entry?
-    const j = JSON.stringify(x);
-    if (there.every((o) => JSON.stringify(o) !== j)) {
-      told.add(k);
-      altered.push(k);
-    }
+    if (far.has(k)) continue;
+    if (
+      there.every(
+        (o) => !(distanceNm(+o.lat, +o.lon, +x.lat, +x.lon) <= SAME_PLACE_NM), // NaN counts as far
+      )
+    )
+      far.add(k);
+    else if (!near.has(k) && there.every((o) => !sameEntry(o, x))) near.add(k);
   }
-  return { list, count: count(base.length, list.length, already), elsewhere, altered };
+  return {
+    list,
+    count: count(base.length, list.length, already),
+    elsewhere: [...far],
+    altered: [...near].filter((k) => !far.has(k)),
+  };
 }
 
 const runwayKey = (r: any) => `${up(r?.airport)}|${up(r?.ident1)}|${up(r?.ident2)}`;
@@ -263,7 +268,7 @@ export function mergeSct(base: SctData, add: SctData): { data: SctData; stats: S
 // lines can differ by a few — a file that writes one side on two lines keeps
 // both when it is loaded first and has them folded into the loaded line when
 // it comes second; bands that are apart, or a third package, do the same — and
-// the direction reference with it (30 m on the real packages).
+// the direction reference with it (55 m on the real packages).
 const endsKey = (sg: number[]) => {
   const a = `${sg[0]},${sg[1]}`,
     b = `${sg[2]},${sg[3]}`;
@@ -542,24 +547,191 @@ export function combineEse(base: EseData, files: EseData[]): { data: EseData; st
 }
 
 // ---------- what the deck says before it merges ----------
+/** The generation of ESE data this build stores: sector numbers on the FIR
+ *  lines of closed sectors, a climbLevel key on every COPX (since 7.12.0).
+ *  The deck keeps it in sb:meta (eseGen) with every ESE load. */
+export const ESE_GEN = 712;
+
 /** ESE data stored by a version before 7.12.0, and what shows it: its COPX
- *  carry no climb levels ("copx") or, where it holds no COPX at all, no FIR
- *  line carries a sector number ("lines"). Nothing can add those afterwards,
- *  and the readers take ANY new-shape entry as proof that all of it is new
- *  (the "parsed by an older version" hints go, "inside the FIR" is then judged
- *  on whatever part a merge brought) — so such data is replaced, never merged
- *  into.
+ *  carry no climb levels ("copx"), or no FIR line carries a sector number
+ *  ("lines"). Nothing can add those afterwards, and the readers take ANY
+ *  new-shape entry as proof that all of it is new (the "parsed by an older
+ *  version" hints go, "inside the FIR" is then judged on whatever part a merge
+ *  brought) — so such data is replaced, never merged into.
  *
- *  The COPX decide when there are any: lines and COPX come from one parse, a
- *  parse since 7.12.0 gives every COPX the key, and its lines can still be
- *  without numbers — a file whose every sector is open (a circle in the
- *  border) has only such lines. Without COPX the lines are all there is to go
- *  by, and "lines" then says what is seen, not when it was stored. */
-export function oldEse(d: Partial<EseData> | null | undefined): false | "copx" | "lines" {
+ *  `gen` is the mark stored with the data (sb:meta eseGen). With it the data
+ *  is known to be whole and of today's shape, whatever it looks like: a file
+ *  whose every sector is open (a circle in the border) has lines without
+ *  numbers too. Data stored before the mark existed is judged on what is
+ *  seen, and "lines" then says what that is, not when it was stored. */
+export function oldEse(
+  d: Partial<EseData> | null | undefined,
+  gen?: unknown,
+): false | "copx" | "lines" {
+  if (typeof gen === "number" && gen >= ESE_GEN) return false;
   const copx = d?.copx || [];
-  if (copx.length) return copx.some((c) => c && "climbLevel" in c) ? false : "copx";
+  if (copx.length && !copx.some((c) => c && "climbLevel" in c)) return "copx";
   const lines = Object.values(d?.firBounds || {}).flat();
   return lines.length && !lines.some((sg) => Array.isArray(sg) && sg.length > 6) ? "lines" : false;
+}
+
+// ---------- the order to take a batch in ----------
+// Among the files of one batch the first one wins a key, as loaded data does
+// over anything new. When the batch is a REPLACE by packages that are loaded
+// — a refresh — the order therefore decides whether each name stays where it
+// is. A picker hands files over in an order of its own, and the loaded file
+// list cannot always say which file is which: navdata from before 7.15.0 is
+// "earlier data", and a new AIRAC cycle may come under new file names. So the
+// order is read from the DATA: of the orders there are, the one after which
+// the fewest keys that are loaded now would resolve to something else.
+
+const grouped = (l: any[] | undefined, key: (x: any) => string) => {
+  const m = new Map<string, any[]>();
+  for (const x of l || []) {
+    const k = key(x);
+    const g = m.get(k);
+    if (g) g.push(x);
+    else m.set(k, [x]);
+  }
+  return m;
+};
+const nameKey = (x: any) => up(x?.name);
+const isNear = (o: any, x: any) => distanceNm(+o.lat, +o.lon, +x.lat, +x.lon) <= SAME_PLACE_NM;
+const isSame = (o: any, x: any) => JSON.stringify(o) === JSON.stringify(x);
+const starName = (s: any) => `${up(s?.airport)}|${up(s?.runway)}|${s?.name}`;
+
+/** For each file: the loaded keys it holds, true where its first entry of the
+ *  key is `as` one of the loaded ones (or, with `first`, as the first of them:
+ *  what a reader that takes the first match would get). */
+function agreement(
+  loaded: any[] | undefined,
+  files: (any[] | undefined)[],
+  tag: string,
+  key: (x: any) => string,
+  as: (o: any, x: any) => boolean,
+  out: Map<string, boolean>[],
+  first = false,
+) {
+  const was = grouped(loaded, key);
+  files.forEach((f, i) => {
+    for (const [k, mine] of grouped(f, key)) {
+      const there = was.get(k);
+      if (there)
+        out[i].set(
+          `${tag}|${k}`,
+          (first ? there.slice(0, 1) : there).some((o) => as(o, mine[0])),
+        );
+    }
+  });
+}
+
+/** Sector files against the loaded sector data: fix and airport names by
+ *  place, runways by their details. */
+export function sctAgrees(loaded: SctData, files: SctData[]): Map<string, boolean>[] {
+  const out = files.map(() => new Map<string, boolean>());
+  const of = (pick: (d: SctData) => any[]) => files.map((f) => pick(f));
+  agreement(
+    loaded.waypoints,
+    of((d) => d.waypoints),
+    "w",
+    nameKey,
+    isNear,
+    out,
+  );
+  agreement(
+    loaded.airports,
+    of((d) => d.airports),
+    "a",
+    nameKey,
+    isNear,
+    out,
+  );
+  agreement(
+    loaded.runways,
+    of((d) => d.runways),
+    "r",
+    runwayKey,
+    isSame,
+    out,
+  );
+  return out;
+}
+
+/** ESE files against the loaded ESE data: positions by their details, and of
+ *  the STARs that share airport, runway and name, the one that comes first. */
+export function eseAgrees(loaded: EseData, files: EseData[]): Map<string, boolean>[] {
+  const out = files.map(() => new Map<string, boolean>());
+  const of = (pick: (d: EseData) => any[]) => files.map((f) => pick(f));
+  agreement(
+    loaded.positions,
+    of((d) => d.positions),
+    "p",
+    positionKey,
+    isSame,
+    out,
+  );
+  const sameStar = (o: any, x: any) => starKey(o) === starKey(x);
+  agreement(
+    loaded.stars,
+    of((d) => d.stars),
+    "s",
+    starName,
+    sameStar,
+    out,
+    true,
+  );
+  return out;
+}
+
+/** The order to take the files in (indices into `agrees`, one map per file as
+ *  sctAgrees / eseAgrees give them): the one in which the fewest loaded keys
+ *  go to a file that holds them otherwise than they are loaded. Among equals,
+ *  the one closest to `prior` — which is also the answer when nothing is at
+ *  stake, and for more than six files (720 orders are tried, not more). */
+export function keepOrder(
+  agrees: Map<string, boolean>[],
+  prior: number[] = agrees.map((_, i) => i),
+): number[] {
+  const n = agrees.length;
+  if (n < 2 || n > 6) return prior;
+  // A key matters when one file holds it as loaded and another does not. All
+  // that counts then is which files hold it and which of them as loaded —
+  // two bit sets — and how many keys share that pattern.
+  const held = new Map<string, [number, number]>();
+  agrees.forEach((m, i) => {
+    for (const [k, ok] of m) {
+      const p = held.get(k) || [0, 0];
+      p[0] |= 1 << i;
+      if (ok) p[1] |= 1 << i;
+      held.set(k, p);
+    }
+  });
+  const patterns = new Map<number, number>();
+  for (const [has, ok] of held.values())
+    if (ok && ok !== has) patterns.set(has * 64 + ok, (patterns.get(has * 64 + ok) || 0) + 1);
+  if (!patterns.size) return prior;
+  /** Loaded keys that would resolve otherwise: the first file that holds the key decides. */
+  const cost = (order: number[]) => {
+    let c = 0;
+    for (const [p, keys] of patterns) {
+      const first = order.find((i) => (p >> 6) & (1 << i)) as number;
+      if (!(p & 63 & (1 << first))) c += keys;
+    }
+    return c;
+  };
+  let best = prior;
+  let least = cost(prior);
+  // every order, `prior` first and the ones nearest to it next: a tie keeps the earlier
+  const walk = (head: number[], rest: number[]) => {
+    if (!rest.length) {
+      const c = cost(head);
+      if (c < least) [best, least] = [head, c];
+      return;
+    }
+    rest.forEach((x, i) => walk([...head, x], [...rest.slice(0, i), ...rest.slice(i + 1)]));
+  };
+  walk([], prior);
+  return best;
 }
 
 /** The STARs that run through one of these fix names, and their airports. */

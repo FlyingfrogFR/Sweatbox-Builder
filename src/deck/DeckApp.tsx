@@ -41,7 +41,7 @@ import { UpdateDialog } from "./UpdateDialog";
 import { StorageDialog, type StorageReason } from "./StorageDialog";
 import { RouteCheckDialog, type RouteAsk } from "./RouteCheckDialog";
 import { NavLoadDialog, type NavAsk } from "./NavLoadDialog";
-import { storedChars } from "../state/navMerge";
+import { storedChars, ESE_GEN } from "../state/navMerge";
 import { buildRouteCheckCtx, checkPoolEntry, routeError } from "../core/routeCheck";
 import { checkForUpdate, installUpdate, skipVersion, type UpdateInfo } from "../net/updater";
 import type { ExportSettings } from "../core/exportSettings";
@@ -85,13 +85,8 @@ function storeTogether(writes: [string, any][]): boolean {
     done.push(w);
   }
   if (done.length === plan.length) return true;
-  for (const w of done.reverse()) {
-    if (w.was === null) storage.del(w.k);
-    else
-      try {
-        storage.set(w.k, JSON.parse(w.was));
-      } catch {}
-  }
+  // (the string itself goes back, so a value that would not parse is restored too)
+  for (const w of done.reverse()) storage.restore(w.k, w.was);
   return false;
 }
 
@@ -107,7 +102,10 @@ export default function DeckApp() {
     result: string;
   } | null>(null);
   const storageAlertRef = useRef(false);
-  // Every key refused since the dialog opened; FREE SPACE retries them all.
+  // Every key whose last write was refused and that has not been stored
+  // since (LATER does not empty it). FREE SPACE retries the ones it has a
+  // source for — the pool, the navdata — and metaToStore reads it to know
+  // which kind of navdata is in memory only.
   const refusedKeys = useRef<Set<string>>(new Set());
   // LATER buys a minute: the 2 s autosave would otherwise reopen the dialog
   // on the very next keystroke.
@@ -158,10 +156,11 @@ export default function DeckApp() {
       keys.some((k) => refusedKeys.current.has(k) && !writing.includes(k));
     const fromDisk = [
       ...(unsaved(SCT_KEYS) ? ["sctAt", "sctFiles"] : []),
-      ...(unsaved(ESE_KEYS) ? ["eseAt", "eseFiles"] : []),
+      ...(unsaved(ESE_KEYS) ? ["eseAt", "eseFiles", "eseGen"] : []),
     ];
     if (!fromDisk.length) return m;
-    const disk = storage.get(KEYS.navMeta) || {};
+    const d = storage.get(KEYS.navMeta);
+    const disk = d && typeof d === "object" ? d : {}; // (a bundle may have stored anything)
     const out = { ...m };
     for (const f of fromDisk) {
       if (f in disk) out[f] = disk[f];
@@ -932,6 +931,9 @@ export default function DeckApp() {
                 );
                 m.eseAt = Date.now();
                 m.eseFiles = n.ese.files || [];
+                // all of the ESE data is of today's shape: a REPLACE parsed it
+                // now, and a MERGE is only offered into data that is (oldEse)
+                m.eseGen = ESE_GEN;
               }
               const lists = writes.map(([k]) => k);
               writes.push([KEYS.navMeta, metaToStore(m, lists)]);
@@ -975,6 +977,7 @@ export default function DeckApp() {
               storage.del(KEYS.gates);
               for (const k of ESE_KEYS) refusedKeys.current.delete(k);
               const m = { ...navMeta, eseAt: null, eseFiles: [] };
+              delete m.eseGen;
               setNavMeta(m);
               storage.set(KEYS.navMeta, metaToStore(m, ESE_KEYS));
             }}
@@ -1189,18 +1192,37 @@ export default function DeckApp() {
             if (!slots.writeSlot(slotNameRef.current, scenarioRef.current))
               failed.push(slotNameRef.current);
             const refused = [...refusedKeys.current];
-            // Navdata goes in as it was loaded, whole or not at all: every
-            // refused list with the sb:meta that names their files.
-            const nav = [...new Set([...refused.filter((k) => NAV_KEYS.has(k)), KEYS.navMeta])];
+            // Navdata goes in as it was loaded: the lists of a kind whole or
+            // not at all, with the sb:meta that names their files. Each kind
+            // on its own, so that one that still does not fit does not keep
+            // the other out — sb:meta then keeps the names that are on disk
+            // for it (metaToStore).
+            const retryNav = () => {
+              let stored = false;
+              for (const [keys, what] of [
+                [SCT_KEYS, "the sector data"],
+                [ESE_KEYS, "the ESE data"],
+              ] as const) {
+                const ks = keys.filter((k) => refusedKeys.current.has(k));
+                if (!ks.length) continue;
+                const set: [string, any][] = ks.map((k) => [k, live[k]()]);
+                if (storeTogether([...set, [KEYS.navMeta, metaToStore(navMeta, ks)]])) {
+                  for (const k of ks) refusedKeys.current.delete(k);
+                  stored = true;
+                } else failed.push(what);
+              }
+              const left = [...SCT_KEYS, ...ESE_KEYS].some((k) => refusedKeys.current.has(k));
+              // sb:meta on its own (a refused CLEAR or import), or done with the last kind
+              if (!left && !stored && !storage.set(KEYS.navMeta, navMeta)) failed.push("meta");
+              else if (!left) refusedKeys.current.delete(KEYS.navMeta);
+            };
             let navTried = false;
             for (const k of refused) {
               if (!NAV_KEYS.has(k)) {
                 if (live[k] && !storage.set(k, live[k]())) failed.push(k.replace(/^sb:/, ""));
               } else if (!navTried) {
                 navTried = true;
-                if (storeTogether(nav.map((n) => [n, live[n]()])))
-                  for (const n of nav) refusedKeys.current.delete(n);
-                else failed.push("the navdata");
+                retryNav();
               }
             }
             setSlotList(slots.listSlots());

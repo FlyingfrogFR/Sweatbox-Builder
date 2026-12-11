@@ -23,7 +23,11 @@ import {
   oldEse,
   starsThrough,
   storedChars,
+  keepOrder,
+  sctAgrees,
+  eseAgrees,
   EARLIER,
+  ESE_GEN,
   SAME_PLACE_NM,
   type EseData,
   type SctData,
@@ -1163,6 +1167,54 @@ describe("what differs from loaded data, and what differs between the new files"
       "LFAA",
     ]);
     expect(combineSct(emptySct(), [loaded, file]).stats.altered).toEqual([]);
+    // a shift in longitude only is as much a difference as one in latitude
+    expect(
+      mergeSct(loaded, { ...emptySct(), waypoints: [wpt("SAMEE", 46, 1 + 0.02 / 60)] }).stats
+        .altered,
+    ).toEqual(["SAMEE"]);
+    // a loaded name with two entries, the new one being the FIRST of them
+    const firstOfTwo: SctData = {
+      ...emptySct(),
+      waypoints: [wpt("TGO", 48, 2, "VOR"), wpt("TGO", 48, 2, "NDB")],
+    };
+    expect(
+      mergeSct(firstOfTwo, { ...emptySct(), waypoints: [wpt("TGO", 48, 2, "VOR")] }).stats.altered,
+    ).toEqual([]);
+    // a file that holds a name in two sections, loaded again, differs in nothing
+    const twoSections = parseSectorFile(
+      sctText({ vor: [["DUO", 48, 2]], fixes: [["DUO", 48, 2]] }),
+    );
+    expect(twoSections.waypoints.length).toBe(2);
+    expect(mergeSct(twoSections, clone(twoSections)).stats.altered).toEqual([]);
+    // it is the fix that is compared — name, type, place — not how the entry is written
+    const written: SctData = {
+      ...emptySct(),
+      waypoints: [{ type: "VOR", lon: 2, lat: 48, name: "tgo", note: "from a bundle" }],
+    };
+    expect(
+      mergeSct(written, { ...emptySct(), waypoints: [wpt("TGO", 48, 2, "VOR")] }).stats.altered,
+    ).toEqual([]);
+  });
+  it("a name the new file holds twice is judged on both copies", () => {
+    const wpt = (name: string, lat: number, lon: number, type = "FIXES") => ({
+      name,
+      lat,
+      lon,
+      type,
+    });
+    const loaded: SctData = { ...emptySct(), waypoints: [wpt("DUO", 48, 2, "VOR")] };
+    const nearThenFar = { ...emptySct(), waypoints: [wpt("DUO", 48, 2, "NDB"), wpt("DUO", 43, 1)] };
+    const farThenNear = { ...emptySct(), waypoints: [wpt("DUO", 43, 1), wpt("DUO", 48, 2, "NDB")] };
+    const sameThenFar = { ...emptySct(), waypoints: [wpt("DUO", 48, 2, "VOR"), wpt("DUO", 43, 1)] };
+    for (const f of [nearThenFar, farThenNear, sameThenFar]) {
+      const st = mergeSct(loaded, f).stats;
+      // one copy is far from the loaded fix: that is a clash, whatever the other copy is
+      expect([st.elsewhere, st.altered]).toEqual([["DUO"], []]);
+    }
+    // through the parser: the file gives DUO as a VOR at the place and as a fix 300 NM off
+    const file = parseSectorFile(sctText({ vor: [["DUO", 48, 2.0003]], fixes: [["DUO", 43, 1]] }));
+    const st = mergeSct(parseSectorFile(sctText({ vor: [["DUO", 48, 2]] })), file).stats;
+    expect([st.elsewhere, st.altered]).toEqual([["DUO"], []]);
   });
   it("a loaded position the new file gives another name is named", () => {
     const loaded = parseESE(eseText({ positions: [position("LFFF_CTR", "128.100")] })) as EseData;
@@ -1217,11 +1269,13 @@ describe("oldEse — ESE data stored before 7.12.0", () => {
     mixed.copx.push(now.copx[0]);
     expect(oldEse(mixed)).toBe(false);
   });
-  it("without any COPX, by FIR lines of which none carries a sector number", () => {
+  it("…or by FIR lines of which none carries a sector number", () => {
     const bare = () => ({ ...clone(A_ESE()), copx: [] }) as EseData;
     expect(oldEse(bare())).toBe(false);
     expect(oldEse(unnumbered(bare()))).toBe("lines");
     expect(oldEse(unnumbered(bare(), 4))).toBe("lines");
+    // beside COPX of today's shape too: lists stored one by one can be of two ages
+    expect(oldEse(unnumbered(clone(A_ESE())))).toBe("lines");
     // a numbered line in ANY FIR is enough: the first FIR alone does not decide
     const second = unnumbered(bare());
     second.firBounds.LFEE = bare().firBounds.LFEE;
@@ -1231,16 +1285,24 @@ describe("oldEse — ESE data stored before 7.12.0", () => {
     first.firBounds.LFFF = bare().firBounds.LFFF;
     expect(oldEse(first)).toBe(false);
   });
-  it("a file parsed today whose sectors are all open is not old data", () => {
+  it("the mark stored with the data settles it: a file whose sectors are all open is not old data", () => {
     const x = OPEN_ESE(true);
     // the parser gives an open sector's line no number, and every COPX the key
     expect(x.firBounds.LFKK.map((sg) => sg.length)).toEqual([6]);
     expect(x.copx.length).toBe(1);
     expect("climbLevel" in x.copx[0]).toBe(true);
-    expect(oldEse(x)).toBe(false);
-    expect(oldEse(clone(x))).toBe(false);
-    // with no COPX in it the lines are all there is to go by, and they look the same as old ones
+    // without the mark its lines look like old ones…
+    expect(oldEse(x)).toBe("lines");
     expect(oldEse(OPEN_ESE(false))).toBe("lines");
+    // …with it, it is what it is: data of today's shape
+    expect(oldEse(x, ESE_GEN)).toBe(false);
+    expect(oldEse(clone(x), ESE_GEN)).toBe(false);
+    expect(oldEse(OPEN_ESE(false), ESE_GEN)).toBe(false);
+    expect(oldEse(x, ESE_GEN + 1)).toBe(false);
+    // anything else in its place is no mark
+    for (const junk of [undefined, null, 0, ESE_GEN - 1, String(ESE_GEN), true, {}])
+      expect([junk, oldEse(x, junk)]).toEqual([junk, "lines"]);
+    expect(oldEse(keyless(clone(A_ESE())), 711)).toBe("copx");
     // COPX alone, no outline at all
     expect(oldEse({ ...emptyEse(), copx: x.copx })).toBe(false);
     expect(oldEse(keyless({ ...emptyEse(), copx: clone(x.copx) }))).toBe("copx");
@@ -1258,6 +1320,200 @@ describe("oldEse — ESE data stored before 7.12.0", () => {
     const old = unnumbered(keyless(clone(A_ESE())));
     expect(oldEse(old)).toBe("copx");
     expect(oldEse(mergeEse(old, B_ESE()).data)).toBe(false);
+  });
+});
+
+describe("keepOrder — the order a batch is taken in is read from the loaded data", () => {
+  const wp = (name: string, lat: number, lon: number) => ({ name, lat, lon, type: "FIXES" });
+  // three packages that reuse each other's point names; loaded P, then Q, then R
+  const P: SctData = {
+    ...emptySct(),
+    waypoints: [wp("CF27", 48, 2), wp("CF09", 48.1, 2), wp("PONLY", 48.5, 2), wp("SHARE", 49, 3)],
+  };
+  const Q: SctData = {
+    ...emptySct(),
+    waypoints: [
+      wp("CF27", 44, 0),
+      wp("CF09", 44.1, 0),
+      wp("FI09", 44.2, 0),
+      wp("QONLY", 44.5, 0),
+      wp("SHARE", 49, 3),
+    ],
+  };
+  const R: SctData = {
+    ...emptySct(),
+    waypoints: [wp("CF27", 51, 5), wp("CF09", 51.1, 5), wp("FI09", 51.2, 5), wp("RONLY", 51.5, 5)],
+  };
+  const loaded = combineSct(emptySct(), [P, Q, R]).data;
+  const order = (files: SctData[], prior?: number[]) => keepOrder(sctAgrees(loaded, files), prior);
+
+  it("two packages: the one that won the names goes first, whichever way they are handed over", () => {
+    const pq = combineSct(emptySct(), [P, Q]).data;
+    expect(keepOrder(sctAgrees(pq, [P, Q]))).toEqual([0, 1]);
+    expect(keepOrder(sctAgrees(pq, [Q, P]))).toEqual([1, 0]);
+    // and a REPLACE in that order is the loaded data again
+    expect(combineSct(emptySct(), [P, Q]).data).toEqual(pq);
+    // loaded the other way round, the other one goes first
+    const qp = combineSct(emptySct(), [Q, P]).data;
+    expect(keepOrder(sctAgrees(qp, [P, Q]))).toEqual([1, 0]);
+  });
+  it("three packages, in each of the six orders they can be picked in", () => {
+    const files = [P, Q, R];
+    for (const perm of [
+      [0, 1, 2],
+      [0, 2, 1],
+      [1, 0, 2],
+      [1, 2, 0],
+      [2, 0, 1],
+      [2, 1, 0],
+    ]) {
+      const picked = perm.map((i) => files[i]);
+      const taken = order(picked).map((i) => picked[i]);
+      expect([perm, taken]).toEqual([perm, files]);
+      expect(combineSct(emptySct(), taken).data).toEqual(loaded);
+    }
+  });
+  it("the file names play no part: a newer copy that gained a fix still goes where its package was", () => {
+    // P again with one more fix, and with FI09 where neither Q nor R has it
+    const P2: SctData = {
+      ...P,
+      waypoints: [...P.waypoints, wp("PNEW", 47, 2), wp("FI09", 48.2, 2)],
+    };
+    const picked = [R, Q, P2];
+    const taken = order(picked);
+    // P2 first: it holds CF27 and CF09 as they are loaded. (Q and R after it as
+    // picked — with FI09 gone to P2 nothing is left between those two.)
+    expect(taken).toEqual([2, 0, 1]);
+    // FI09 goes to P2, one name against two the other way. The order cannot
+    // help that one: the deck counts it and says so
+    const after = combineSct(
+      emptySct(),
+      taken.map((i) => picked[i]),
+    ).data.waypoints;
+    expect(after.find((w) => w.name === "CF27")).toEqual(wp("CF27", 48, 2));
+    expect(mergeSct(loaded, { ...emptySct(), waypoints: after }).stats.elsewhere).toEqual(["FI09"]);
+  });
+  it("where nothing is at stake the order given stands", () => {
+    const X: SctData = { ...emptySct(), waypoints: [wp("XONLY", 40, 1)] };
+    const Y: SctData = { ...emptySct(), waypoints: [wp("YONLY", 41, 1)] };
+    expect(order([X, Y])).toEqual([0, 1]);
+    expect(order([X, Y], [1, 0])).toEqual([1, 0]);
+    // files that both hold a loaded name as loaded, or both otherwise: nothing to choose
+    expect(order([P, clone(P)])).toEqual([0, 1]);
+    expect(order([Q, clone(Q)], [1, 0])).toEqual([1, 0]);
+    // nothing loaded, one file, no file
+    expect(keepOrder(sctAgrees(emptySct(), [Q, P]))).toEqual([0, 1]);
+    expect(order([Q])).toEqual([0]);
+    expect(keepOrder([])).toEqual([]);
+  });
+  it("a tie keeps the order nearest to the one given", () => {
+    // Q and R both lose CF27 to P; between Q and R the loaded data sides with Q on FI09
+    expect(order([R, Q, P])).toEqual([2, 1, 0]);
+    // X has nothing at stake: it stays where the given order has it
+    const X: SctData = { ...emptySct(), waypoints: [wp("XONLY", 40, 1)] };
+    expect(order([X, Q, P])).toEqual([0, 2, 1]);
+    expect(order([Q, X, P])).toEqual([1, 2, 0]);
+    expect(order([Q, P, X])).toEqual([1, 0, 2]);
+    expect(order([Q, P, X], [2, 0, 1])).toEqual([2, 1, 0]);
+  });
+  it("more than six files are taken as given", () => {
+    const seven = [Q, P, Q, P, Q, P, Q];
+    expect(order(seven)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    expect(order([Q, P, Q, P, Q, P])[0]).toBe(1);
+  });
+  it("runways and airports count like names", () => {
+    const base = parseSectorFile(
+      sctText({ airports: [["LFAA", 48.1, 2.1]], runways: [rwy("LFAA", "09", "27")] }),
+    );
+    const other = parseSectorFile(
+      sctText({ airports: [["LFAA", 44.9, 0.9]], runways: [rwy("LFAA", "09", "27", 48.3, 2.4)] }),
+    );
+    const ag = sctAgrees(base, [other, clone(base)]);
+    expect([...ag[0]]).toEqual([
+      ["a|LFAA", false],
+      ["r|LFAA|09|27", false],
+    ]);
+    expect([...ag[1]]).toEqual([
+      ["a|LFAA", true],
+      ["r|LFAA|09|27", true],
+    ]);
+    expect(keepOrder(ag)).toEqual([1, 0]);
+  });
+  it("a name counts as loaded where ANY loaded entry of it is, and a file by its FIRST entry of it", () => {
+    const two: SctData = {
+      ...emptySct(),
+      waypoints: [
+        { name: "DUO", lat: 48, lon: 2, type: "VOR" },
+        { name: "DUO", lat: 44, lon: 0, type: "FIXES" },
+      ],
+    };
+    const atSecond: SctData = { ...emptySct(), waypoints: [wp("DUO", 44, 0)] };
+    const atNeither: SctData = { ...emptySct(), waypoints: [wp("DUO", 51, 5)] };
+    const firstFarThenNear: SctData = {
+      ...emptySct(),
+      waypoints: [wp("DUO", 51, 5), wp("DUO", 48, 2)],
+    };
+    const ag = sctAgrees(two, [atSecond, atNeither, firstFarThenNear, two]);
+    expect(ag.map((m) => m.get("w|DUO"))).toEqual([true, false, false, true]);
+    expect(keepOrder(sctAgrees(two, [atNeither, atSecond]))).toEqual([1, 0]);
+    expect(keepOrder(sctAgrees(two, [firstFarThenNear, two]))).toEqual([1, 0]);
+  });
+  it("ESE files: positions by their details, and the STAR that comes first for an airport, runway and name", () => {
+    const ab = combineEse(emptyEse(), [A_ESE(), B_ESE()]).data;
+    // A and B give LFAA 27 ALPHA1B other points: A's comes first in the loaded list
+    const ag = eseAgrees(ab, [B_ESE(), A_ESE()]);
+    expect(ag[0].get("s|LFAA|27|ALPHA1B")).toBe(false);
+    expect(ag[1].get("s|LFAA|27|ALPHA1B")).toBe(true);
+    expect(ag[0].get("p|LFFF_CTR:128.100")).toBe(true);
+    expect(keepOrder(ag)).toEqual([1, 0]);
+    expect(keepOrder(eseAgrees(ab, [A_ESE(), B_ESE()]))).toEqual([0, 1]);
+    // a position with another name decides as well
+    const renamed = parseESE(
+      eseText({ positions: ["LFFF_CTR:Paris Control:128.100:XX:X:LFXX:CTR:-:-:0000:0000"] }),
+    ) as EseData;
+    const one = parseESE(eseText({ positions: [position("LFFF_CTR", "128.100")] })) as EseData;
+    expect(keepOrder(eseAgrees(one, [renamed, clone(one)]))).toEqual([1, 0]);
+  });
+  it("is the cheapest order there is, and the first such from the one given (seeded, against a plain count)", () => {
+    let seed = 715;
+    const rnd = (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % n;
+    };
+    const perms = (l: number[]): number[][] =>
+      l.length < 2
+        ? [l]
+        : l.flatMap((x, i) => perms([...l.slice(0, i), ...l.slice(i + 1)]).map((p) => [x, ...p]));
+    let reordered = 0;
+    for (let t = 0; t < 300; t++) {
+      const n = 2 + rnd(4);
+      const agrees = Array.from({ length: n }, () => {
+        const m = new Map<string, boolean>();
+        for (let k = 0; k < 8; k++) if (rnd(3)) m.set(`k${k}`, !rnd(2));
+        return m;
+      });
+      // the plain count: go through the files in order, a key belongs to the first that holds it
+      const cost = (order: number[]) => {
+        const seen = new Set<string>();
+        let c = 0;
+        for (const i of order)
+          for (const [k, ok] of agrees[i]) {
+            if (seen.has(k)) continue;
+            seen.add(k);
+            if (!ok) c++;
+          }
+        return c;
+      };
+      const prior = perms(agrees.map((_, i) => i))[rnd(2) ? 0 : rnd(n)];
+      const all = perms(prior);
+      const least = Math.min(...all.map(cost));
+      const want = all.find((p) => cost(p) === least);
+      expect(keepOrder(agrees, prior)).toEqual(want);
+      if (String(want) !== String(prior)) reordered++;
+    }
+    expect(reordered).toBeGreaterThan(50);
   });
 });
 
@@ -1468,6 +1724,36 @@ describe.skipIf(!real)("real packages (SBX_SECTORS, SBX_SECTOR_FILES=A,B)", () =
     for (const [n, w] of l0) if (l1.get(n) !== w) moved++;
     expect(moved).toBe(0);
     expect(ab.data.waypoints.length).toBeGreaterThan(sct[0].waypoints.length);
+  });
+  it("picked in any order, the files are taken in the order the loaded data was built in", () => {
+    const { sct, ese } = load();
+    const ab = combineSct(emptySct(), sct).data;
+    const abe = combineEse(emptyEse(), ese).data;
+    const back = [...sct.keys()].reverse();
+    expect(keepOrder(sctAgrees(ab, sct))).toEqual([...sct.keys()]);
+    expect(
+      keepOrder(
+        sctAgrees(
+          ab,
+          back.map((i) => sct[i]),
+        ),
+      ).map((i) => back[i]),
+    ).toEqual([...sct.keys()]);
+    expect(
+      keepOrder(
+        eseAgrees(
+          abe,
+          back.map((i) => ese[i]),
+        ),
+      ).map((i) => back[i]),
+    ).toEqual([...ese.keys()]);
+    // a REPLACE by all of them in that order stores what is loaded, to the letter
+    expect(JSON.stringify(combineSct(emptySct(), sct).data)).toBe(JSON.stringify(ab));
+    // and no name is at the loaded place yet another entry
+    expect(combineSct(ab, sct).stats.altered).toEqual([]);
+    expect(combineSct(ab, sct).stats.elsewhere.length).toBe(
+      combineSct(sct[0], sct.slice(1)).stats.elsewhere.length,
+    );
   });
   it("inside a FIR after the merge = inside it in one of the files; no line lost, invented or repeated", () => {
     const { sct, ese } = load();
