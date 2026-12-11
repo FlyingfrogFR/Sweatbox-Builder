@@ -3,10 +3,16 @@
 // engine already flew, so "closest" is not a projection of the present
 // vectors: it is what happens on the routes as written, if nobody intervenes.
 //
-// Pure: no drawing, no React. The closest approach is sampled exactly as the
+// Pure: no drawing, no React. Everything ahead is sampled exactly as the
 // engine's probeConflicts samples (every 4 s on the scenario clock, nearest
 // track step, only while both aircraft are on their routes), so a pair listed
-// under SEPARATION reads the same figures here.
+// under SEPARATION loses its minimum at the same second here, and the worst
+// of a loss reads the same figures.
+//
+// Two different things are told apart: the CLOSEST the two get (lateral
+// distance alone, whatever the levels) and a LOSS (both minima infringed at
+// once). A pair can cross 2000 ft apart and lose separation a minute later
+// while one descends through the other's level.
 import { sample, distNM, bearing, onRouteEnd, type Track } from "./engine";
 
 const STEP = 4;
@@ -22,12 +28,15 @@ export interface PairSeries {
   dAlt: Float32Array;
   /** closest[k]: index of the smallest distance from sample k to the end. */
   closest: Int32Array;
-  loss: Map<string, Int32Array>;
+  loss: Map<string, { next: Int32Array; worst: Int32Array }>;
 }
 export interface Closest {
   d: number;
   dAlt: number;
   t: number;
+  /** The series stops here with the two still closing: a route ends, the
+   *  pair may get closer afterwards and nothing here knows. */
+  atEnd?: boolean;
 }
 export interface Measure {
   /** Now, interpolated like the scope draws the two aircraft. */
@@ -37,8 +46,11 @@ export interface Measure {
   brg: number;
   /** The closest the two get from now on; null once a route has ended. */
   closest: Closest | null;
-  /** The next second (now included) both minima are infringed; null if never. */
-  lossAt: number | null;
+  /** The minimum in force, at the sample nearest to now: lost or not. */
+  lost: boolean;
+  /** The next loss (now included): when it starts, and its worst — the
+   *  smallest distance while both minima are infringed. Null if none. */
+  loss: { at: number; worst: Closest } | null;
 }
 
 const at = (tr: Track, t: number) => Math.min(tr.n - 1, Math.round((t - tr.t0) / tr.dt));
@@ -68,27 +80,46 @@ export function pairSeries(ta: Track, tb: Track): PairSeries | null {
   return { ta, tb, t0, t1: t0 + (n - 1) * STEP, d, dAlt, closest, loss: new Map() };
 }
 
-/** nextLoss[k]: first sample from k on with both minima infringed, or -1. */
-function lossIndex(s: PairSeries, latSep: number, vertSep: number): Int32Array {
+/** For one pair of minima: next[k] is the first sample from k on with both
+ *  infringed, worst[k] the one of them with the smallest distance (the
+ *  earlier on a tie); -1 when there is none. */
+function lossIndex(s: PairSeries, latSep: number, vertSep: number) {
   const key = latSep + "|" + vertSep;
-  let nx = s.loss.get(key);
-  if (!nx) {
-    const n = s.d.length;
-    nx = new Int32Array(n);
-    let next = -1;
+  let ix = s.loss.get(key);
+  if (!ix) {
+    const n = s.d.length,
+      next = new Int32Array(n),
+      worst = new Int32Array(n);
+    let nx = -1,
+      w = -1;
     for (let k = n - 1; k >= 0; k--) {
-      if (s.d[k] < latSep && s.dAlt[k] < vertSep) next = k;
-      nx[k] = next;
+      if (s.d[k] < latSep && s.dAlt[k] < vertSep) {
+        nx = k;
+        if (w < 0 || s.d[k] <= s.d[w]) w = k;
+      }
+      next[k] = nx;
+      worst[k] = w;
     }
-    s.loss.set(key, nx);
+    s.loss.set(key, (ix = { next, worst }));
   }
-  return nx;
+  return ix;
 }
+const point = (s: PairSeries, k: number): Closest => {
+  const n = s.d.length,
+    c: Closest = { d: s.d[k], dAlt: s.dAlt[k], t: s.t0 + k * STEP };
+  if (k === n - 1 && (n === 1 || s.d[n - 1] < s.d[n - 2])) c.atEnd = true;
+  return c;
+};
 
 /** The closest the pair gets over the whole time both are on their routes. */
 export function closestEver(s: PairSeries): Closest {
-  const k = s.closest[0];
-  return { d: s.d[k], dAlt: s.dAlt[k], t: s.t0 + k * STEP };
+  return point(s, s.closest[0]);
+}
+/** The worst of the pair's losses of these minima over that time: the
+ *  smallest distance while both are infringed. Null if there is no loss. */
+export function worstLoss(s: PairSeries, latSep: number, vertSep: number): Closest | null {
+  const w = lossIndex(s, latSep, vertSep).worst[0];
+  return w < 0 ? null : { d: s.d[w], dAlt: s.dAlt[w], t: s.t0 + w * STEP };
 }
 
 /** The pair at scenario time t; null while either aircraft is not flying. */
@@ -105,16 +136,25 @@ export function measureAt(
     dAlt: Math.abs(a.alt - b.alt),
     brg: bearing(a.lat, a.lon, b.lat, b.lon),
     closest: null,
-    lossAt: null,
+    lost: false,
+    loss: null,
   };
   if (t > s.t1) return out;
   // the first sample at or after now
-  const k = Math.max(0, Math.ceil((t - s.t0) / STEP)),
-    c = s.closest[k];
-  out.closest = { d: s.d[c], dAlt: s.dAlt[c], t: s.t0 + c * STEP };
+  const n = s.d.length,
+    k = Math.max(0, Math.ceil((t - s.t0) / STEP));
+  out.closest = point(s, s.closest[k]);
   if (sep) {
-    const l = lossIndex(s, sep.latSep, sep.vertSep)[k];
-    if (l >= 0) out.lossAt = s.t0 + l * STEP;
+    const ix = lossIndex(s, sep.latSep, sep.vertSep),
+      near = Math.min(n - 1, Math.max(0, Math.round((t - s.t0) / STEP)));
+    out.lost = s.d[near] < sep.latSep && s.dAlt[near] < sep.vertSep;
+    if (ix.next[k] >= 0) {
+      const w = ix.worst[k];
+      out.loss = {
+        at: s.t0 + ix.next[k] * STEP,
+        worst: { d: s.d[w], dAlt: s.dAlt[w], t: s.t0 + w * STEP },
+      };
+    }
   }
   return out;
 }
@@ -122,7 +162,7 @@ export function measureAt(
 // ---------- which pairs are measured ----------
 export const MAX_PAIRS = 6;
 export interface MeasureState {
-  /** Measured pairs, by callsign, oldest first. */
+  /** Measured pairs, by aircraft key, oldest first. */
   pairs: [string, string][];
   /** The first aircraft of a pair being picked. */
   first: string | null;
@@ -131,18 +171,31 @@ export const NO_MEASURE: MeasureState = { pairs: [], first: null };
 const same = (p: [string, string], x: string, y: string) =>
   (p[0] === x && p[1] === y) || (p[0] === y && p[1] === x);
 
+/** One key per aircraft: its callsign, or callsign + NUL + n for the second
+ *  and later aircraft of the same name (a scenario fault, but both can be
+ *  told apart and measured). Pairs kept by key survive an edit. */
+export function aircraftKeys(callsigns: string[]): string[] {
+  const seen = new Map<string, number>();
+  return callsigns.map((cs) => {
+    const n = (seen.get(cs) || 0) + 1;
+    seen.set(cs, n);
+    return n === 1 ? cs : `${cs}\u0000${n}`;
+  });
+}
+export const callsignOf = (key: string) => key.split("\u0000")[0];
+
 /** One aircraft picked for the SEP tool: the first of a pair, or the second.
  *  Picking the first again lets go of it; a pair picked twice is removed;
  *  beyond MAX_PAIRS the oldest goes. */
-export function pickForMeasure(state: MeasureState, callsign: string): MeasureState {
-  if (!callsign) return state;
-  if (state.first === null) return { ...state, first: callsign };
-  if (state.first === callsign) return { ...state, first: null };
+export function pickForMeasure(state: MeasureState, key: string): MeasureState {
+  if (!key) return state;
+  if (state.first === null) return { ...state, first: key };
+  if (state.first === key) return { ...state, first: null };
   const x = state.first;
-  if (state.pairs.some((p) => same(p, x, callsign)))
-    return { pairs: state.pairs.filter((p) => !same(p, x, callsign)), first: null };
+  if (state.pairs.some((p) => same(p, x, key)))
+    return { pairs: state.pairs.filter((p) => !same(p, x, key)), first: null };
   return {
-    pairs: [...state.pairs, [x, callsign] as [string, string]].slice(-MAX_PAIRS),
+    pairs: [...state.pairs, [x, key] as [string, string]].slice(-MAX_PAIRS),
     first: null,
   };
 }
@@ -150,8 +203,8 @@ export function dropPair(state: MeasureState, x: string, y: string): MeasureStat
   return { ...state, pairs: state.pairs.filter((p) => !same(p, x, y)) };
 }
 /** Keep what still exists after the scenario was recomputed. */
-export function keepKnown(state: MeasureState, callsigns: Set<string>): MeasureState {
-  const pairs = state.pairs.filter((p) => callsigns.has(p[0]) && callsigns.has(p[1])),
-    first = state.first !== null && callsigns.has(state.first) ? state.first : null;
+export function keepKnown(state: MeasureState, keys: Set<string>): MeasureState {
+  const pairs = state.pairs.filter((p) => keys.has(p[0]) && keys.has(p[1])),
+    first = state.first !== null && keys.has(state.first) ? state.first : null;
   return pairs.length === state.pairs.length && first === state.first ? state : { pairs, first };
 }

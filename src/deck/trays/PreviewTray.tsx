@@ -41,6 +41,35 @@ const fmtT = (s: number) => {
     x = s % 60;
   return (h ? h + ":" : "") + String(m).padStart(2, "0") + ":" + String(x).padStart(2, "0");
 };
+/** The part of a segment inside the w × h scope (Liang–Barsky); null if none. */
+function clipSegment(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  w: number,
+  h: number,
+): [number, number, number, number] | null {
+  const dx = x2 - x1,
+    dy = y2 - y1;
+  let t0 = 0,
+    t1 = 1;
+  for (const [p, q] of [
+    [-dx, x1],
+    [dx, w - x1],
+    [-dy, y1],
+    [dy, h - y1],
+  ]) {
+    if (p === 0) {
+      if (q < 0) return null;
+    } else {
+      const r = q / p;
+      if (p < 0) t0 = Math.max(t0, r);
+      else t1 = Math.min(t1, r);
+    }
+  }
+  return t0 > t1 ? null : [x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy];
+}
 const altStr = (a: number) =>
   (a >= 5000 ? "F" : "A") + String(Math.round(a / 100)).padStart(3, "0");
 
@@ -231,20 +260,18 @@ export function PreviewTray({
   const [full, setFull] = useState(false);
   const [measuring, setMeasuring] = useState(false);
   const [meas, setMeas] = useState<MS.MeasureState>(MS.NO_MEASURE);
-  const byCs = useMemo(() => {
-    const m = new Map<string, number>();
-    sim?.scn.aircraft.forEach((a: any, i: number) => {
-      if (!m.has(a.callsign)) m.set(a.callsign, i);
-    });
-    return m;
-  }, [sim]);
+  const keys = useMemo(
+    () => MS.aircraftKeys((sim?.scn.aircraft || []).map((a: any) => a.callsign)),
+    [sim],
+  );
+  const byKey = useMemo(() => new Map(keys.map((k, i) => [k, i] as [string, number])), [keys]);
   const pairs = useMemo(
     () =>
       !sim
         ? []
         : meas.pairs.map(([x, y]) => {
-            const ia = byCs.get(x) ?? -1,
-              ib = byCs.get(y) ?? -1;
+            const ia = byKey.get(x) ?? -1,
+              ib = byKey.get(y) ?? -1;
             return {
               x,
               y,
@@ -253,7 +280,7 @@ export function PreviewTray({
               s: ia >= 0 && ib >= 0 ? MS.pairSeries(sim.tracks[ia], sim.tracks[ib]) : null,
             };
           }),
-    [sim, meas.pairs, byCs],
+    [sim, meas.pairs, byKey],
   );
   const tRef = useRef(0);
   const dirty = useRef(true);
@@ -276,7 +303,8 @@ export function PreviewTray({
     measuring,
     meas,
     pairs,
-    byCs,
+    keys,
+    byKey,
   };
   useEffect(() => {
     dirty.current = true;
@@ -286,6 +314,7 @@ export function PreviewTray({
     setPlaying(false);
     setFull(false);
     setMeasuring(false);
+    setMeas((m) => (m.first === null ? m : { ...m, first: null }));
   }, [open]);
   // A pick left half-done does not outlive the tool being put down.
   useEffect(() => {
@@ -305,7 +334,9 @@ export function PreviewTray({
       return;
     }
     tRef.current = Math.min(tRef.current, sim.T);
-    setMeas((m) => MS.keepKnown(m, new Set(sim.scn.aircraft.map((a: any) => a.callsign))));
+    setMeas((m) =>
+      MS.keepKnown(m, new Set(MS.aircraftKeys(sim.scn.aircraft.map((a: any) => a.callsign)))),
+    );
     setSel((i) => {
       const cs = prev.sim?.scn.aircraft[i]?.callsign;
       return cs ? sim.scn.aircraft.findIndex((a: any) => a.callsign === cs) : -1;
@@ -547,14 +578,23 @@ export function PreviewTray({
       });
       drawMeasures(ctx, v, s, t);
     } else labels.current = [];
+    // the aircraft may have moved from under a pointer that did not
+    const mp = mouse.current;
+    if (mp && !drag.current?.moved) {
+      const u = under(mp.x, mp.y);
+      cv.style.cursor = u.label || u.ac >= 0 ? "pointer" : "";
+    }
     drawTimeline();
     syncBar();
   };
   // SEP tool: a dotted line between the two aircraft of each measured pair
-  // with the distance and level difference now, then what is coming: the
-  // closest they get from now on, or the loss of separation ahead.
+  // with the distance and level difference now, then what is coming on the
+  // routes as written: the closest they get, or the loss of the minimum in
+  // force and its worst. Amber: a loss is ahead. Red: it is lost now, at the
+  // 4 s sample SEPARATION counts on. Once a route has ended nothing is judged.
   const drawMeasures = (ctx: CanvasRenderingContext2D, v: any, s: Sim, t: number) => {
-    const L = live.current;
+    const L = live.current,
+      { W, H } = size.current;
     const at = (i: number) => {
       const tr = s.tracks[i];
       return tr && tr.n ? E.sample(tr, t) : null;
@@ -564,15 +604,23 @@ export function PreviewTray({
     ctx.textBaseline = "top";
     ctx.textAlign = "left";
     ctx.lineWidth = 1;
+    // what a label must not cover: every aircraft drawn, with its tag
+    const keep = hits.current.map((h) => ({ x: h.x - 8, y: h.y - 34, w: 120, h: 46 }));
+    const overlap = (x: number, y: number, w: number, h: number, r: any) =>
+      Math.max(0, Math.min(x + w, r.x + r.w) - Math.max(x, r.x)) *
+      Math.max(0, Math.min(y + h, r.y + r.h) - Math.max(y, r.y));
+    const nmft = (c: { d: number; dAlt: number }) =>
+      `${c.d.toFixed(1)} NM ${Math.round(c.dAlt)} ft`;
     for (const p of L.pairs as any[]) {
       const pa = p.ia >= 0 ? at(p.ia) : null,
         pb = p.ib >= 0 ? at(p.ib) : null;
       if (!pa || !pb) continue;
-      const m = p.s ? MS.measureAt(p.s, t, { latSep: L.sep, vertSep: 1000 }) : null;
+      const ended = pa.offRoute || pb.offRoute,
+        m = p.s && !ended ? MS.measureAt(p.s, t, { latSep: L.sep, vertSep: 1000 }) : null;
       const d = m ? m.d : E.distNM(pa.lat, pa.lon, pb.lat, pb.lon),
         dAlt = m ? m.dAlt : Math.abs(pa.alt - pb.alt);
-      const lost = d < L.sep && dAlt < 1000,
-        col = lost ? MEAS.lost : m && m.lossAt !== null ? MEAS.ahead : MEAS.line;
+      const lost = !!m && m.lost,
+        col = lost ? MEAS.lost : m && m.loss ? MEAS.ahead : MEAS.line;
       const x1 = v.px(pa.lon),
         y1 = v.py(pa.lat),
         x2 = v.px(pb.lon),
@@ -584,19 +632,49 @@ export function PreviewTray({
       ctx.lineTo(x2, y2);
       ctx.stroke();
       ctx.setLineDash([]);
-      const l1 = `${d.toFixed(1)} NM  ${Math.round(dAlt)} ft`;
-      let l2 = "";
+      const l1 = nmft({ d, dAlt });
+      let l2 = ended ? "route ended" : "";
       if (m && m.closest) {
-        const c = m.closest,
-          // "closest now": nothing closer is left on the routes (a pair in
-          // steady trail reads that all along)
-          min = c.t > t + 4 ? `min ${c.d.toFixed(1)} NM in ${fmtT(c.t - t)}` : "closest now";
-        l2 = !lost && m.lossAt !== null ? `loss in ${fmtT(m.lossAt - t)}, ${min}` : min;
+        if (m.loss && !lost) l2 = `loss in ${fmtT(m.loss.at - t)}, min ${nmft(m.loss.worst)}`;
+        else {
+          // while it is lost, the worst of the loss; else the closest approach
+          const c = lost && m.loss ? m.loss.worst : m.closest;
+          l2 =
+            c.t <= t || d <= c.d + 0.05
+              ? "closest now"
+              : c.atEnd
+                ? `${nmft(c)} at route end in ${fmtT(c.t - t)}`
+                : `min ${nmft(c)} in ${fmtT(c.t - t)}`;
+        }
       }
-      const bw = Math.ceil(Math.max(ctx.measureText(l1).width, ctx.measureText(l2).width)) + 24,
-        bh = l2 ? 31 : 18,
-        bx = Math.round((x1 + x2) / 2 + 8),
-        by = Math.round((y1 + y2) / 2 + 8);
+      // The label sits by the middle of the part of the line that is on the
+      // scope, on the side where it covers the least traffic.
+      const seg = clipSegment(x1, y1, x2, y2, W, H);
+      if (!seg) continue;
+      const mx = (seg[0] + seg[2]) / 2,
+        my = (seg[1] + seg[3]) / 2,
+        bw = Math.ceil(Math.max(ctx.measureText(l1).width, ctx.measureText(l2).width)) + 24,
+        bh = l2 ? 31 : 18;
+      let bx = 0,
+        by = 0,
+        best = Infinity;
+      for (const [cx, cy] of [
+        [mx + 8, my + 8],
+        [mx + 8, my - 8 - bh],
+        [mx - 8 - bw, my + 8],
+        [mx - 8 - bw, my - 8 - bh],
+      ]) {
+        const x = Math.round(Math.max(2, Math.min(W - bw - 2, cx))),
+          y = Math.round(Math.max(2, Math.min(H - bh - 2, cy)));
+        let cost = 0;
+        for (const r of keep) cost += overlap(x, y, bw, bh, r);
+        for (const r of labels.current) cost += overlap(x, y, bw, bh, r);
+        if (cost < best) {
+          best = cost;
+          bx = x;
+          by = y;
+        }
+      }
       ctx.fillStyle = "rgba(20,24,26,.85)";
       ctx.fillRect(bx, by, bw, bh);
       ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
@@ -608,7 +686,7 @@ export function PreviewTray({
       labels.current.push({ x: bx, y: by, w: bw, h: bh, a: p.x, b: p.y });
     }
     // the pair being picked: a ring on the first aircraft, a ruler to the pointer
-    const first = L.meas.first === null ? undefined : L.byCs.get(L.meas.first),
+    const first = L.meas.first === null ? undefined : L.byKey.get(L.meas.first),
       pf = first === undefined ? null : at(first);
     if (pf) {
       const x = v.px(pf.lon),
@@ -619,8 +697,7 @@ export function PreviewTray({
       ctx.arc(x, y, 9, 0, 6.2832);
       ctx.stroke();
       if (mp) {
-        const { W, H } = size.current,
-          lon = (v.x0 + (mp.x - W / 2) / v.k) / D2R,
+        const lon = (v.x0 + (mp.x - W / 2) / v.k) / D2R,
           lat = M.invMercY(v.y0 - (mp.y - H / 2) / v.k);
         ctx.setLineDash([2, 3]);
         ctx.beginPath();
@@ -751,12 +828,11 @@ export function PreviewTray({
     };
     e.currentTarget.setPointerCapture(e.pointerId);
   };
-  // What is under a point of the scope: a measured pair's label, else the
-  // nearest aircraft within 18 px.
+  // What is under a point of the scope: the nearest aircraft within 18 px,
+  // or a measured pair's label. An aircraft wins over a label lying on it —
+  // except on the label's ×, which always lets go of the pair. Of two labels
+  // one over the other, the one drawn last (on top) is the one hit.
   const under = (x: number, y: number) => {
-    const label = labels.current.find(
-      (l) => x >= l.x && x <= l.x + l.w && y >= l.y && y <= l.y + l.h,
-    );
     let ac = -1,
       bd = 18 * 18;
     for (const h of hits.current) {
@@ -766,20 +842,23 @@ export function PreviewTray({
         ac = h.i;
       }
     }
-    return { label, ac };
+    for (let k = labels.current.length - 1; k >= 0; k--) {
+      const l = labels.current[k];
+      if (x < l.x || x > l.x + l.w || y < l.y || y > l.y + l.h) continue;
+      if (ac < 0 || x >= l.x + l.w - 16) return { label: l, ac: -1 };
+      break;
+    }
+    return { label: undefined, ac };
   };
   const onPointerMove = (e: any) => {
     const d = drag.current;
+    const r0 = e.currentTarget.getBoundingClientRect();
+    mouse.current = { x: e.clientX - r0.left, y: e.clientY - r0.top };
+    if (live.current.meas.first !== null) dirty.current = true;
     if (!d || !d.moved) {
-      // not panning: the pointer shows what a click would take, and the
-      // ruler of a pair being picked follows it
-      const r = e.currentTarget.getBoundingClientRect(),
-        x = e.clientX - r.left,
-        y = e.clientY - r.top,
-        u = under(x, y);
-      mouse.current = { x, y };
+      // not panning: the pointer shows what a click would take
+      const u = under(mouse.current.x, mouse.current.y);
       e.currentTarget.style.cursor = u.label || u.ac >= 0 ? "pointer" : "";
-      if (live.current.meas.first !== null) dirty.current = true;
     }
     if (!d) return;
     if (Math.abs(e.clientX - d.x) + Math.abs(e.clientY - d.y) > 4) d.moved = true;
@@ -804,19 +883,14 @@ export function PreviewTray({
       setMeas((m) => MS.dropPair(m, a, b));
       return;
     }
-    const callsign = (i: number): string => (i >= 0 && L.sim?.scn.aircraft[i]?.callsign) || "";
-    // SEP on, or Shift held: the click picks an aircraft for the tool
-    if (L.measuring || e.shiftKey) {
-      const cs = callsign(u.ac),
-        from = !L.measuring && L.sel !== u.ac ? callsign(L.sel) : "";
-      setMeas((m) => {
-        if (!cs) return m.first === null ? m : { ...m, first: null };
-        // Shift+click with an aircraft selected measures from that one
-        return MS.pickForMeasure(m.first === null && from ? { ...m, first: from } : m, cs);
-      });
+    // SEP on, Shift held, or a pair half picked: the click is for the tool
+    if (L.measuring || e.shiftKey || L.meas.first !== null) {
+      const key: string = u.ac >= 0 ? L.keys[u.ac] || "" : "";
+      setMeas((m) =>
+        key ? MS.pickForMeasure(m, key) : m.first === null ? m : { ...m, first: null },
+      );
       return;
     }
-    setMeas((m) => (m.first === null ? m : { ...m, first: null }));
     setSel(u.ac);
   };
   const onPointerLeave = () => {
@@ -869,6 +943,7 @@ export function PreviewTray({
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (document.querySelector('[aria-modal="true"]')) return; // a dialog has the keys
       const tg = e.target as HTMLElement;
       // The tray's own time slider keeps the keys (its native 1 s arrow
       // step is replaced by the tray's 30 s / 5 min).
@@ -890,19 +965,20 @@ export function PreviewTray({
       )
         setSpeed(SPEEDS[+e.code.slice(-1) - 1]);
       // By the letter typed, so AZERTY and QWERTY agree.
-      else if (!e.shiftKey && e.key.toLowerCase() === "f") setFull((x) => !x);
-      else if (!e.shiftKey && e.key.toLowerCase() === "m") setMeasuring((x) => !x);
+      else if (e.shiftKey || e.repeat) return;
+      else if (e.key.toLowerCase() === "f") setFull((x) => !x);
+      else if (e.key.toLowerCase() === "m") setMeasuring((x) => !x);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   // Escape steps back before the deck closes the tray: first a pick left
   // half-done, then the full window. Ahead of the deck's own listener
-  // (capture), and never over a dialog.
+  // (capture), and never over a dialog or the rail's open menu.
   useEffect(() => {
     if (!open) return;
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || document.querySelector('[aria-modal="true"]')) return;
+      if (e.key !== "Escape" || document.querySelector('[aria-modal="true"], .sr-menu')) return;
       const L = live.current;
       if (L.meas.first !== null) setMeas((m) => ({ ...m, first: null }));
       else if (L.full) setFull(false);
@@ -912,6 +988,21 @@ export function PreviewTray({
     window.addEventListener("keydown", onEsc, true);
     return () => window.removeEventListener("keydown", onEsc, true);
   }, [open]);
+  // The full window covers the rail, the output pane and the dock. When the
+  // focus goes to something under it (Ctrl+E opening the name plate, Tab
+  // walking on), the tray steps back so what has the keyboard is in sight.
+  const trayRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open || !full) return;
+    const onFocus = (e: FocusEvent) => {
+      const tg = e.target as HTMLElement | null,
+        tray = trayRef.current?.closest(".dk-tray");
+      if (!tg || !tray || tray.contains(tg) || tg.closest?.('[aria-modal="true"]')) return;
+      setFull(false);
+    };
+    document.addEventListener("focusin", onFocus);
+    return () => document.removeEventListener("focusin", onFocus);
+  }, [open, full]);
 
   // ---------- panels ----------
   const order: Record<string, number> = { error: 0, warn: 1, info: 2 };
@@ -937,61 +1028,63 @@ export function PreviewTray({
       title="PREVIEW"
       onDone={close}
       headExtra={
-        <span className="flex items-center gap-2 ml-1.5 min-w-0">
-          <select
-            value={picked}
-            onChange={(e) =>
-              setUnitPick(e.target.value ? { id: scnId, label: e.target.value } : null)
-            }
-            disabled={!maps.units.length}
-            className={`${INPUT} w-[170px] min-w-0 shrink`}
-            title="CoFrance map unit — taken from the scenario; choose another to override"
-          >
-            <option value="">
-              {maps.units.length ? `auto · ${autoPick?.label || ""}` : "no maps"}
-            </option>
-            {maps.units.map((u) => (
-              <option key={u.label} value={u.label}>
-                {u.label}
-              </option>
-            ))}
-          </select>
-          <span className="relative min-w-0 flex">
-            <button
-              onClick={() => rwIcaos.length && setRwOpen((o) => !o)}
-              disabled={!rwIcaos.length}
-              className="font-mono text-[10.5px] text-tx5 hover:text-tx2 truncate min-w-0 max-w-[300px] text-left"
-              title="Runways in use, from the scenario's ILS lines — click to change"
-              data-preview-rwy
+        <span className="flex flex-wrap items-center gap-x-2 gap-y-1.5 ml-1.5 min-w-0">
+          <span className="flex items-center gap-2 min-w-0 flex-[1_1_120px]">
+            <select
+              value={picked}
+              onChange={(e) =>
+                setUnitPick(e.target.value ? { id: scnId, label: e.target.value } : null)
+              }
+              disabled={!maps.units.length}
+              className={`${INPUT} w-[170px] min-w-0 shrink`}
+              title="CoFrance map unit — taken from the scenario; choose another to override"
             >
-              {rwSummary}
-            </button>
-            {rwOpen && (
-              <div className="absolute left-0 top-full mt-1.5 z-10 bg-panel border border-bd3 rounded-lg p-2.5 flex flex-col gap-1.5 shadow-[0_12px_30px_rgb(0_0_0/0.4)]">
-                {rwIcaos.map((icao) =>
-                  (["arr", "dep"] as const).map((role) => {
-                    const list = [...rules.rw[icao][role]].sort();
-                    if (!list.length) return null;
-                    return (
-                      <div key={icao + role} className="flex items-center gap-1.5">
-                        <span className={`${HEAD} w-[78px]`}>
-                          {icao} {role === "arr" ? "LANDING" : "DEPARTING"}
-                        </span>
-                        {list.map((rn) => (
-                          <Latch
-                            key={rn}
-                            on={(rw[icao]?.[role] || []).includes(rn)}
-                            onClick={() => toggleRw(icao, role, rn)}
-                          >
-                            {rn}
-                          </Latch>
-                        ))}
-                      </div>
-                    );
-                  }),
-                )}
-              </div>
-            )}
+              <option value="">
+                {maps.units.length ? `auto · ${autoPick?.label || ""}` : "no maps"}
+              </option>
+              {maps.units.map((u) => (
+                <option key={u.label} value={u.label}>
+                  {u.label}
+                </option>
+              ))}
+            </select>
+            <span className="relative min-w-0 flex">
+              <button
+                onClick={() => rwIcaos.length && setRwOpen((o) => !o)}
+                disabled={!rwIcaos.length}
+                className="font-mono text-[10.5px] text-tx5 hover:text-tx2 truncate min-w-0 max-w-[300px] text-left"
+                title="Runways in use, from the scenario's ILS lines — click to change"
+                data-preview-rwy
+              >
+                {rwSummary}
+              </button>
+              {rwOpen && (
+                <div className="absolute left-0 top-full mt-1.5 z-10 bg-panel border border-bd3 rounded-lg p-2.5 flex flex-col gap-1.5 shadow-[0_12px_30px_rgb(0_0_0/0.4)]">
+                  {rwIcaos.map((icao) =>
+                    (["arr", "dep"] as const).map((role) => {
+                      const list = [...rules.rw[icao][role]].sort();
+                      if (!list.length) return null;
+                      return (
+                        <div key={icao + role} className="flex items-center gap-1.5">
+                          <span className={`${HEAD} w-[78px]`}>
+                            {icao} {role === "arr" ? "LANDING" : "DEPARTING"}
+                          </span>
+                          {list.map((rn) => (
+                            <Latch
+                              key={rn}
+                              on={(rw[icao]?.[role] || []).includes(rn)}
+                              onClick={() => toggleRw(icao, role, rn)}
+                            >
+                              {rn}
+                            </Latch>
+                          ))}
+                        </div>
+                      );
+                    }),
+                  )}
+                </div>
+              )}
+            </span>
           </span>
           <DeckKey
             size="sm"
@@ -1021,7 +1114,7 @@ export function PreviewTray({
       }
       full={full}
     >
-      <div className="h-full flex flex-col min-h-0" data-preview>
+      <div ref={trayRef} className="h-full flex flex-col min-h-0" data-preview>
         <div className="flex-1 min-h-0 flex">
           {/* scope */}
           <div ref={boxRef} className="relative flex-1 min-w-0" style={{ background: M.SCOPE_BG }}>
@@ -1049,6 +1142,76 @@ export function PreviewTray({
               <div className="px-3 py-2 border-b border-bd1 text-am-fg" data-preview-nonav>
                 ! Load navdata in SETUP to resolve routes
               </div>
+            )}
+            {(measuring || pairs.length > 0 || meas.first !== null) && (
+              <section className="px-3 pt-2.5 pb-2 border-b border-bd1" data-preview-measure>
+                <div className="flex items-center gap-1.5 mb-1.5">
+                  <span className={HEAD}>MEASURE</span>
+                  <span className="text-tx7 text-[10px]">on the routes as written</span>
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  {pairs.map((p) => {
+                    // a pair that loses the minimum in force: the worst of
+                    // it, as SEPARATION lists it; else the closest approach
+                    const w = p.s ? MS.worstLoss(p.s, sep, 1000) : null,
+                      c = w || (p.s ? MS.closestEver(p.s) : null);
+                    return (
+                      <div
+                        key={p.x + "|" + p.y}
+                        className="flex items-start rounded hover:bg-inset"
+                      >
+                        <button
+                          onClick={() => {
+                            if (c) seek(c.t);
+                            setSel(p.ia);
+                          }}
+                          className="flex-1 min-w-0 text-left px-1.5 py-1 flex flex-col"
+                          title={
+                            w
+                              ? "Jump to the worst of the loss"
+                              : "Jump to the moment the two are closest"
+                          }
+                        >
+                          <b className="text-tx2 truncate">
+                            {MS.callsignOf(p.x)} / {MS.callsignOf(p.y)}
+                          </b>
+                          {c ? (
+                            <span className="flex gap-2">
+                              <span
+                                className={`whitespace-nowrap ${w ? "text-am-fg" : "text-tx5"}`}
+                              >
+                                {w ? "loss" : c.atEnd ? "route end" : "closest"} {c.d.toFixed(1)} NM{" "}
+                                {Math.round(c.dAlt)} ft
+                              </span>
+                              <span className="flex-1" />
+                              <span className="text-tx7">T+{fmtT(c.t)}</span>
+                            </span>
+                          ) : (
+                            <span className="text-tx7">never on their routes together</span>
+                          )}
+                        </button>
+                        <button
+                          onClick={() => setMeas((m) => MS.dropPair(m, p.x, p.y))}
+                          className="flex-none px-1.5 py-1 text-tx7 hover:text-tx2"
+                          title="Stop measuring this pair"
+                          aria-label={`Stop measuring ${MS.callsignOf(p.x)} and ${MS.callsignOf(p.y)}`}
+                        >
+                          ×
+                        </button>
+                      </div>
+                    );
+                  })}
+                  <div className="text-tx7 px-1.5 py-1">
+                    {meas.first !== null
+                      ? `${MS.callsignOf(meas.first)}: click the second aircraft.`
+                      : pairs.length >= MS.MAX_PAIRS
+                        ? `${MS.MAX_PAIRS} pairs at most: the next one replaces the oldest.`
+                        : measuring
+                          ? "Click an aircraft, then another."
+                          : "Shift+click two aircraft to measure another pair."}
+                  </div>
+                </div>
+              </section>
             )}
             <section className="px-3 pt-2.5 pb-2 border-b border-bd1" data-preview-checks>
               <div className="flex items-center gap-2 mb-1.5">
@@ -1132,70 +1295,6 @@ export function PreviewTray({
                 )}
               </div>
             </section>
-            {(measuring || pairs.length > 0 || meas.first !== null) && (
-              <section className="px-3 pt-2.5 pb-2 border-b border-bd1" data-preview-measure>
-                <div className="flex items-center gap-1.5 mb-1.5">
-                  <span className={HEAD}>MEASURE</span>
-                  <span className="text-tx7 text-[10px]">closest, on the routes as written</span>
-                </div>
-                <div className="flex flex-col gap-0.5">
-                  {pairs.map((p) => {
-                    const c = p.s ? MS.closestEver(p.s) : null;
-                    return (
-                      <div
-                        key={p.x + "|" + p.y}
-                        className="flex items-start rounded hover:bg-inset"
-                      >
-                        <button
-                          onClick={() => {
-                            if (c) seek(c.t);
-                            setSel(p.ia);
-                          }}
-                          className="flex-1 min-w-0 text-left px-1.5 py-1 flex flex-col"
-                          title="Jump to the moment the two are closest"
-                        >
-                          <b className="text-tx2 truncate">
-                            {p.x} / {p.y}
-                          </b>
-                          {c ? (
-                            <span className="flex gap-2">
-                              <span
-                                className={`whitespace-nowrap ${
-                                  c.d < sep && c.dAlt < 1000 ? "text-am-fg" : "text-tx5"
-                                }`}
-                              >
-                                {c.d.toFixed(1)} NM {Math.round(c.dAlt)} ft
-                              </span>
-                              <span className="flex-1" />
-                              <span className="text-tx7">T+{fmtT(c.t)}</span>
-                            </span>
-                          ) : (
-                            <span className="text-tx7">never on their routes together</span>
-                          )}
-                        </button>
-                        <button
-                          onClick={() => setMeas((m) => MS.dropPair(m, p.x, p.y))}
-                          className="flex-none px-1.5 py-1 text-tx7 hover:text-tx2"
-                          title="Stop measuring this pair"
-                          aria-label={`Stop measuring ${p.x} and ${p.y}`}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    );
-                  })}
-                  <div className="text-tx7 px-1.5 py-1">
-                    {meas.first !== null
-                      ? `${meas.first}: click the second aircraft.`
-                      : pairs.length >= MS.MAX_PAIRS
-                        ? `${MS.MAX_PAIRS} pairs at most: the next one replaces the oldest.`
-                        : measuring
-                          ? "Click an aircraft, then another."
-                          : "Shift+click two aircraft to measure another pair."}
-                  </div>
-                </div>
-              </section>
-            )}
             <section className="px-3 pt-2.5 pb-3 flex flex-col gap-1" data-preview-selected>
               <span className={`${HEAD} mb-0.5`}>SELECTED</span>
               {!a || !r ? (
