@@ -29,9 +29,9 @@ in the update prompt.
     treat it as on the ground" is behind **NOTES** for these aircraft; it is
     still a warning for an aircraft that starts in the air less than 1000 ft
     above the field.
-  - New warning: GROUND parks at the field's own elevation but does not set
-    AIRPORT ALTITUDE in SETUP for you. When that is still 0, or more than
-    100 ft too low, CHECKS says so once and gives the value to enter.
+  - New warning: when ground traffic stands more than 100 ft above the
+    AIRPORT ALTITUDE of the scenario, CHECKS says so once and gives the value
+    to enter.
   - A session with nothing but ground traffic opens framed on the apron, and
     the mouse wheel zooms in far enough to tell two stands apart.
   - Limits: PREVIEW does not push back, taxi or take off. An aircraft on the
@@ -39,6 +39,21 @@ in the update prompt.
     it flies after take-off is neither replayed nor checked. This replaces
     the 7.14.0 note that told you to ignore the SEPARATION rows and the route
     CHECKS in a ground session.
+
+- **GROUND sets the airport altitude.** GROUND parks its traffic at the
+  field's elevation (LFLL 821 ft, LFBO 499 ft, LFML 73 ft), and until now left
+  AIRPORT ALTITUDE in SETUP alone: a new LFLL ground session was exported
+  with `AIRPORT_ALT:0.0` and every aircraft 821 ft above it.
+  - **GENERATE** now sets AIRPORT ALTITUDE to the field's elevation when it is
+    still 0, and says so. WILL GENERATE lists it beforehand.
+  - An altitude you have set yourself is kept. FIELD then shows both numbers
+    and a key (**SET 821 FT** at LFLL) that aligns them in one click, before
+    or after you generate.
+  - Generate for another field and the altitude follows, if it was the
+    elevation of the ground traffic you are replacing.
+  - A session generated before this version, with its altitude still 0, is
+    not changed when you open it: FIELD shows the same key, and GENERATE
+    again sets the altitude as well.
 
 ## 7.14.0 — 2026-12-11
 
