@@ -890,7 +890,7 @@ export function PreviewTray({
                   ))}
                 {sim && conflicts.length > 200 && (
                   <div className="text-tx7 px-1.5 py-1">
-                    +{conflicts.length - 200} later ones not listed.
+                    +{conflicts.length - 200} more not listed.
                   </div>
                 )}
                 {sim && !conflicts.length && (

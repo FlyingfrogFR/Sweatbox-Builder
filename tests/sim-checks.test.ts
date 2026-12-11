@@ -2,12 +2,22 @@
 // the grouped CHECKS rows (src/sim/checks.ts) and the map unit taken from the
 // session's own ICAO. Nothing here touches the generators.
 import { describe, it, expect } from "vitest";
-import { emptyNav, addFix, parseScenario, resolveRoute, lint } from "../src/sim/engine";
+import {
+  emptyNav,
+  addFix,
+  parseScenario,
+  resolveRoute,
+  lint,
+  bearing,
+  angDiff,
+  distNM,
+} from "../src/sim/engine";
 import { checks, splitUnresolved } from "../src/sim/checks";
 import { autoUnit, buildUnits } from "../src/sim/cofrance";
 import { deriveExportSettings, seedFromName } from "../src/core/exportSettings";
 import { generateSweatbox } from "../src/core/generateSweatbox";
 import { emptyAc } from "../src/core/model";
+import { destinationPoint } from "../src/core/geo";
 
 // ALPHA, BRAVO and CHARL are in the "sector file"; everything else is not.
 const nav = () => {
@@ -343,6 +353,165 @@ describe("checks — rows about the deck's own output are left out", () => {
     expect(shown(about(rows, /^Spawn heading /))).toEqual([
       "warn: Spawn heading 180° but ALPHA bears 90° (90° off).",
     ]);
+  });
+
+  // ---- what the two rows stood in for must not be lost with them ----
+
+  it("a first route point left behind keeps its warning (sim route not trimmed to the spawn fix)", () => {
+    // RIM18 → CENTR → RIM06 is a straight line. The spawn was moved to CENTR
+    // and the sim route still opens on RIM18: the deck aims at RIM06, dead
+    // ahead and in line with CENTR, while the replay turns back to RIM18.
+    const { rows, raw } = exported([
+      {
+        lat: wpts[0].lat,
+        lon: wpts[0].lon,
+        spawnWaypoint: "CENTR",
+        preEntryNm: 10,
+        simRoute: "RIM18 CENTR RIM06",
+        fpRoute: "RIM18 CENTR RIM06",
+      },
+    ]);
+    expect(about(raw, /^Spawn heading /)).toHaveLength(1);
+    expect(about(rows, /^Spawn heading /)).toEqual(about(raw, /^Spawn heading /));
+    expect(about(rows, /^Spawn heading /)[0].msg).toMatch(/but RIM18 bears .* \(1[78]\d° off\)/);
+  });
+
+  it("a spawn left pointing north at the 1 NM minimum gets the heading warning the engine skips", () => {
+    // A hand-made aircraft (no spawnMode) whose second sim token is an airway:
+    // the deck writes heading 0 whatever the track.
+    const { scn, routes, rows, raw } = exported(
+      wpts.slice(1).map((w) => ({
+        spawnMode: undefined,
+        lat: w.lat,
+        lon: w.lon,
+        spawnWaypoint: w.name,
+        preEntryNm: 1,
+        simRoute: `${w.name} UN858 CENTR`,
+        fpRoute: `${w.name} UN858 CENTR`,
+      })),
+    );
+    expect(scn.aircraft.every((a: any) => a.hdg === 0)).toBe(true);
+    // The engine: a "Spawns 1.0 NM" error and no heading row for those under 1 NM.
+    const under = scn.aircraft.filter(
+      (a: any, i: number) => distNM(a.lat, a.lon, routes[i].pts[0].lat, routes[i].pts[0].lon) < 1,
+    );
+    expect(under.length).toBeGreaterThan(0);
+    expect(about(raw, /^Spawns 1\.0 NM /)).toHaveLength(under.length);
+    expect(about(rows, /^Spawns /)).toEqual([]);
+    // Every aircraft that points well away from its first fix is warned, once.
+    scn.aircraft.forEach((a: any, i: number) => {
+      const p0 = routes[i].pts[0],
+        off = Math.abs(angDiff(a.hdg, bearing(a.lat, a.lon, p0.lat, p0.lon)));
+      const mine = about(rows, /^Spawn heading /).filter((r: any) => r.idx === i);
+      if (off > 31) expect(mine.map((r: any) => [r.level, r.cs])).toEqual([["warn", a.callsign]]);
+      if (off < 29) expect(mine).toEqual([]);
+    });
+  });
+
+  it("a second route point really closer than 1 NM is not hidden behind the first at 1.0", () => {
+    // Inbound course 0 to FFFFF on the equator, then back on itself: NNNNN is
+    // 1.5 NM from FFFFF after a 150° turn, 0.8 NM from the spawn.
+    const F = { name: "FFFFF", lat: 0, lon: 2 };
+    const fixes = [
+      { name: "PPPPP", ...destinationPoint(0, 2, 180, 40) },
+      F,
+      { name: "NNNNN", ...destinationPoint(0, 2, 150, 1.5) },
+      { name: "EEEEE", ...destinationPoint(0, 2, 150, 31.5) },
+    ];
+    const text = generateSweatbox(
+      {
+        airportAlt: 0,
+        ils: [],
+        holdings: [],
+        controllers: [{ callsign: "LFBB_CTR", freq: "125.100" }],
+        aircraft: [
+          {
+            ...emptyAc(),
+            callsign: "DCK0",
+            type: "A320",
+            origin: "EGLL",
+            dest: "LEMD",
+            spawnMode: "waypoint",
+            lat: F.lat,
+            lon: F.lon,
+            spawnWaypoint: "FFFFF",
+            preEntryNm: 1,
+            simRoute: "FFFFF NNNNN EEEEE",
+            fpRoute: "PPPPP FFFFF NNNNN EEEEE",
+          },
+        ],
+      },
+      fixes,
+      { initPseudoPilot: "LFBB_CTR" },
+    );
+    const n = emptyNav();
+    for (const w of fixes) addFix(n, w.name, w.lat, w.lon, "fix");
+    const { rows, raw } = run(parseScenario(text), n);
+    // The engine stops at FFFFF, which reads back a hair under 1 NM.
+    expect(shown(about(raw, /^Spawns /))).toEqual([
+      "error: Spawns 1.0 NM from FFFFF. Keep at least 1 NM or EuroScope may turn it north.",
+    ]);
+    expect(shown(about(rows, /^Spawns /))).toEqual([
+      "error: Spawns 0.8 NM from NNNNN. Keep at least 1 NM or EuroScope may turn it north.",
+    ]);
+  });
+
+  // ---- the edges of the two filters ----
+  const S = "45.6000000:-0.1000000"; // north-west of ALPHA, off the line of fixes
+  const to = (lat: number, lon: number) => Math.round(bearing(45.6, -0.1, lat, lon));
+  const B = to(45, 0.7),
+    C = to(45, 1.4);
+  const enc = (h: number) => String(Math.round(h * 2.88) * 4);
+  const several = (...b: string[]) =>
+    run(parseScenario(["CONTROLLER:LFEE_CTR:133.005", ...b].join("\n")), nav());
+  const hd = (rows: any[]) => about(rows, /^Spawn heading /).map((r: any) => r.cs);
+
+  it("with two aircraft, only the one aimed at its own second point is left out (either order)", () => {
+    const hand = (cs: string) => block(cs, "ALPHA BRAVO", { pos: S, hdg: enc(270) });
+    const deck = (cs: string) => block(cs, "ALPHA CHARL", { pos: S, hdg: enc(C) });
+    let r = several(hand("HND"), deck("DCK"));
+    expect(hd(r.raw)).toEqual(["HND", "DCK"]);
+    expect(hd(r.rows)).toEqual(["HND"]);
+    r = several(deck("DCK"), hand("HND"));
+    expect(hd(r.raw)).toEqual(["DCK", "HND"]);
+    expect(hd(r.rows)).toEqual(["HND"]);
+  });
+  it("0.9 NM is still an error", () => {
+    const { rows } = rowsFor("ALPHA BRAVO", nav(), { pos: "45.0000000:-0.0212000" });
+    expect(shown(about(rows, /^Spawns /))).toEqual([
+      "error: Spawns 0.9 NM from ALPHA. Keep at least 1 NM or EuroScope may turn it north.",
+    ]);
+  });
+  it("10° left or right of the second point is still warned", () => {
+    for (const h of [C - 10, C + 10]) {
+      const r = rowsFor("ALPHA CHARL BRAVO", nav(), { pos: S, hdg: enc(h) });
+      expect(hd(r.raw)).toEqual(["AFR1"]);
+      expect(hd(r.rows)).toEqual(["AFR1"]);
+    }
+  });
+  it("a heading aimed at the third point is still warned; at the second it is not", () => {
+    let r = rowsFor("ALPHA CHARL BRAVO", nav(), { pos: S, hdg: enc(B) });
+    expect(hd(r.raw)).toEqual(["AFR1"]);
+    expect(hd(r.rows)).toEqual(["AFR1"]);
+    r = rowsFor("ALPHA CHARL BRAVO", nav(), { pos: S, hdg: enc(C) });
+    expect(hd(r.raw)).toEqual(["AFR1"]);
+    expect(hd(r.rows)).toEqual([]);
+  });
+  it("a deck-aimed spawn with a point missing mid-route is still left out", () => {
+    const r = rowsFor("ALPHA CHARL XXXXA BRAVO", nav(), { pos: S, hdg: enc(C) });
+    expect(hd(r.raw)).toEqual(["AFR1"]);
+    expect(hd(r.rows)).toEqual([]);
+  });
+  it("the 'near the field' row is not taken for the 1 NM row", () => {
+    const text = [
+      "AIRPORT_ALT:500",
+      "ILS27:45.0000000:-0.7000000:270",
+      "CONTROLLER:LFEE_CTR:133.005",
+      block("AFR1", "ALPHA BRAVO").replace(":35000:0:", ":1000:0:"),
+    ].join("\n");
+    const r = run(parseScenario(text), nav());
+    expect(about(r.raw, /^Spawns at /)).toHaveLength(1);
+    expect(about(r.rows, /^Spawns at /)).toHaveLength(1);
   });
 });
 

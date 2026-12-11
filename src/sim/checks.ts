@@ -17,30 +17,59 @@
 // - "Spawns 1.0 NM from X. Keep at least 1 NM…" — 1 NM is the deck's minimum
 //   and default pre-entry offset. Written with seven decimals it reads back
 //   as 0.999996 about half the time, and the engine's "< 1" calls that an
-//   error. The row goes when the distance it prints is 1.0.
+//   error. The row goes when the distance it prints is 1.0 — after the two
+//   things it stood in for have been looked at: the engine stops at the
+//   first route point under 1 NM, so the next two are measured here, and it
+//   skips its heading check under 1 NM, so that check is run here.
 // - "Spawn heading 118° but B bears 79°" — the deck aims a spawn at the fix
 //   AFTER its spawn fix (generateSweatbox, parity-locked), so every route
 //   that bends at the spawn fix gets this warning and nothing can be done
-//   about it. The row goes when the heading points at the second route point;
-//   a heading that points nowhere on the route is still reported.
+//   about it. The row goes when the heading points at the second route point
+//   and the first one is still ahead; a heading that points nowhere on the
+//   route, or away from a first point left behind (a sim route not trimmed
+//   to its spawn fix), is still reported.
 //
 // The engine is untouched: it stays the line-for-line port of engine.js.
-import { lint, bearing, angDiff, type Nav } from "./engine";
+import { lint, bearing, angDiff, distNM, type Nav } from "./engine";
 
 const AT_MINIMUM = /^Spawns 1\.0 NM from /,
   SPAWN_HEADING = /^Spawn heading /;
-/** A lint row that only describes how the deck places and aims a spawn. */
-function deckOwn(row: any, scn: any, routes: any[]): boolean {
-  if (!(row.idx >= 0)) return false;
-  if (AT_MINIMUM.test(row.msg)) return true;
-  if (!SPAWN_HEADING.test(row.msg)) return false;
-  const a = scn.aircraft[row.idx],
-    next = routes[row.idx] && routes[row.idx].pts[1];
+const bearingTo = (a: any, p: any) => bearing(a.lat, a.lon, p.lat, p.lon);
+/** The deck's own aim: at the second route point, the first one still ahead. */
+function deckAimed(a: any, pts: any[]): boolean {
   return (
-    !!next &&
+    pts.length > 1 &&
     isFinite(a.hdg) &&
-    Math.abs(angDiff(a.hdg, bearing(a.lat, a.lon, next.lat, next.lon))) <= 3
+    Math.abs(angDiff(a.hdg, bearingTo(a, pts[1]))) <= 3 &&
+    Math.abs(angDiff(a.hdg, bearingTo(a, pts[0]))) < 150
   );
+}
+/** A lint row as the tray lists it: itself, another row in its place, or null. */
+function forDeck(row: any, scn: any, routes: any[]): any | null {
+  if (!(row.idx >= 0)) return row;
+  const a = scn.aircraft[row.idx],
+    pts: any[] = (routes[row.idx] && routes[row.idx].pts) || [];
+  if (SPAWN_HEADING.test(row.msg)) return deckAimed(a, pts) ? null : row;
+  if (!AT_MINIMUM.test(row.msg) || !pts.length) return row;
+  for (let k = 0; k < Math.min(3, pts.length); k++) {
+    const d = distNM(a.lat, a.lon, pts[k].lat, pts[k].lon);
+    if (d < 1 && d.toFixed(1) !== "1.0")
+      return {
+        ...row,
+        msg: `Spawns ${d.toFixed(1)} NM from ${pts[k].name}. Keep at least 1 NM or EuroScope may turn it north.`,
+      };
+  }
+  if (isFinite(a.hdg) && distNM(a.lat, a.lon, pts[0].lat, pts[0].lon) < 1) {
+    const brg = bearingTo(a, pts[0]),
+      off = Math.abs(angDiff(a.hdg, brg));
+    if (off > 30 && !deckAimed(a, pts))
+      return {
+        ...row,
+        level: "warn",
+        msg: `Spawn heading ${Math.round(a.hdg)}° but ${pts[0].name} bears ${Math.round(brg)}° (${Math.round(off)}° off).`,
+      };
+  }
+  return null;
 }
 
 /**
@@ -100,7 +129,9 @@ export function checks(scn: any, nav: Nav | null, routes: any[]) {
     tails.push(tail);
     return { ...r, unresolved: head };
   });
-  const out = lint(scn, nav, shown).filter((row: any) => !deckOwn(row, scn, routes));
+  const out = lint(scn, nav, shown)
+    .map((row: any) => forDeck(row, scn, routes))
+    .filter(Boolean);
   scn.aircraft.forEach((a: any, i: number) => {
     const tail = tails[i];
     // lint says nothing about the route of an aircraft it could not place
