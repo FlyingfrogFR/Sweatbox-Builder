@@ -20,6 +20,8 @@ import {
   emptyEse,
   fileList,
   namedFirst,
+  oldEse,
+  starsThrough,
   storedChars,
   EARLIER,
   SAME_PLACE_NM,
@@ -272,6 +274,11 @@ describe("mergeSct — what is loaded stays", () => {
   it("names the fixes and airports the new file places somewhere else — not the ones a rounding apart", () => {
     expect(stats.elsewhere).toEqual(["ABC", "20LOC"]);
     expect(stats.airportsElsewhere).toEqual(["LFAA"]);
+    // one file onto loaded data: nothing is "between new files"
+    expect(stats.between).toEqual([]);
+    expect(stats.airportsBetween).toEqual([]);
+    // B's LFAA 09/27 is A's, line for line
+    expect(stats.runwaysChanged).toEqual([]);
   });
   it("runways: a loaded one is not added again, two of a new one stay two", () => {
     expect(data.runways.filter((r) => r.airport === "LFAA").length).toBe(2); // A's own pair
@@ -425,13 +432,26 @@ describe("mergeFir — two files' outlines of one FIR", () => {
     ] as [number, number, boolean][])
       expect(insideFir({ lat, lon }, r.segs)).toBe(want);
   });
-  it("the same ends at another level band is another line", () => {
-    const lo = [[48, 2, 49, 2, 0, 19500, 0]];
+  it("the same ends at a level band that is apart is another line", () => {
+    const lo = [[48, 2, 49, 2, 0, 5000, 0]];
     const hi = [[48, 2, 49, 2, 19500, 66000, 0]];
     expect(mergeFir(lo, hi).segs).toEqual([
-      [48, 2, 49, 2, 0, 19500, 0],
+      [48, 2, 49, 2, 0, 5000, 0],
       [48, 2, 49, 2, 19500, 66000, 1],
     ]);
+    // nothing between FL050 and FL195 was invented
+    expect(linesAt(mergeFir(lo, hi).segs, 12000)).toEqual([]);
+  });
+  it("…and at a band that touches or overlaps, the loaded line widened to both", () => {
+    const lo = [[48, 2, 49, 2, 0, 19500, 0]];
+    expect(mergeFir(lo, [[49, 2, 48, 2, 19500, 66000, 0]])).toEqual({
+      segs: [[48, 2, 49, 2, 0, 66000, 0]],
+      grew: true,
+    });
+    expect(mergeFir(lo, [[48, 2, 49, 2, 5000, 24500, 7]]).segs).toEqual([
+      [48, 2, 49, 2, 0, 24500, 0],
+    ]);
+    expect(lo).toEqual([[48, 2, 49, 2, 0, 19500, 0]]); // the loaded array was copied, not written
   });
   it("a new line of an open sector (no sector number) is added once, as a line to cross", () => {
     const base = [[48, 2, 49, 2, 0, 19500, 0]];
@@ -476,6 +496,27 @@ describe("mergeFir — two files' outlines of one FIR", () => {
       [50, 2, 51, 2],
     ]);
   });
+  it("a new sector traced only by loaded lines still joins the FIR", () => {
+    // loaded: two squares side by side (sectors 0 and 1). new: the rectangle around both.
+    const W = [
+      [48, 2, 49, 2, 0, 19500, 0],
+      [49, 2, 49, 3, 0, 19500, 0],
+      [49, 3, 48, 3, 0, 19500, 0, 1],
+      [48, 3, 48, 2, 0, 19500, 0],
+      [49, 3, 49, 4, 0, 19500, 1],
+      [49, 4, 48, 4, 0, 19500, 1],
+      [48, 4, 48, 3, 0, 19500, 1],
+    ];
+    const around = [0, 1, 3, 4, 5, 6].map((i) => [...W[i].slice(0, 6), 0]);
+    const r = mergeFir(W, around);
+    expect(r.grew).toBe(true);
+    expect(r.segs.length).toBe(W.length); // no new line
+    expect(r.segs[0]).toEqual([48, 2, 49, 2, 0, 19500, 0, 2]); // a new number, after the loaded ones
+    expect(r.segs[2]).toEqual(W[2]); // the inner line is not part of it
+    const j = mergeFirBounds({ LFFF: W }, { LFFF: around });
+    expect(j.joined).toEqual(["LFFF"]);
+    expect(j.bounds.LFFF).toEqual(r.segs);
+  });
   it("mergeFirBounds: an empty outline neither adds nor erases a FIR", () => {
     const base = { LFFF: a };
     const r = mergeFirBounds(base, { LFFF: [], LFXX: [] });
@@ -484,12 +525,482 @@ describe("mergeFir — two files' outlines of one FIR", () => {
   });
 });
 
+// A rectangle as four lines, and the same lines traced the other way round.
+const sq = (s: number, w: number, n: number, e: number, lo: number, hi: number, ...o: number[]) => [
+  [s, w, n, w, lo, hi, ...o],
+  [n, w, n, e, lo, hi, ...o],
+  [n, e, s, e, lo, hi, ...o],
+  [s, e, s, w, lo, hi, ...o],
+];
+const backwards = (segs: number[][]) =>
+  segs.map(([a, b, c, d, ...rest]) => [c, d, a, b, ...rest]).reverse();
+/** The generator's direction reference: the mean of every line's ends. */
+const reference = (segs: number[][]) => {
+  let lat = 0,
+    lon = 0;
+  for (const sg of segs) {
+    lat += sg[0] + sg[2];
+    lon += sg[1] + sg[3];
+  }
+  return [lat / (segs.length * 2), lon / (segs.length * 2)];
+};
+/** The lines there are to cross at a level, whichever way they were traced. */
+const linesAt = (segs: number[][], ft: number) => {
+  const out = new Set<string>();
+  for (const sg of segs) {
+    if (sg.length >= 6 && !(sg[4] <= ft && ft <= sg[5])) continue;
+    const a = `${sg[0]},${sg[1]}`,
+      b = `${sg[2]},${sg[3]}`;
+    out.add(a < b ? `${a};${b}` : `${b};${a}`);
+  }
+  return [...out].sort();
+};
+
+describe("mergeFir — what the loaded outline already has is not stored again", () => {
+  const base = sq(48, 2, 49, 3, 0, 66000, 0);
+
+  it("the same sector traced the other way is that sector again", () => {
+    expect(mergeFir(base, backwards(sq(48, 2, 49, 3, 0, 66000, 5)))).toEqual({
+      segs: base,
+      grew: false,
+    });
+  });
+  it("…and under a narrower level band, as a neighbour's file gives it", () => {
+    expect(mergeFir(base, sq(48, 2, 49, 3, 0, 19500, 0))).toEqual({ segs: base, grew: false });
+    expect(mergeFir(base, backwards(sq(48, 2, 49, 3, 19500, 24500, 3)))).toEqual({
+      segs: base,
+      grew: false,
+    });
+    // so the direction reference of the loaded FIR stays where it was
+    expect(reference(mergeFir(base, sq(48, 2, 49, 3, 0, 19500, 0)).segs)).toEqual(reference(base));
+  });
+  it("a band that reaches further widens the loaded lines: the boundary exists at more levels", () => {
+    const low = sq(48, 2, 49, 3, 0, 19500, 0);
+    const r = mergeFir(low, backwards(sq(48, 2, 49, 3, 0, 66000, 4)));
+    // the same four lines, the same sector, no second copy — only the band grew
+    expect(r).toEqual({ segs: sq(48, 2, 49, 3, 0, 66000, 0), grew: true });
+    expect(linesAt(low, 30000)).toEqual([]);
+    expect(linesAt(r.segs, 30000).length).toBe(4);
+    expect(reference(r.segs)).toEqual(reference(low));
+    // a floor reaching lower counts too
+    expect(mergeFir(sq(48, 2, 49, 3, 5000, 66000, 0), sq(48, 2, 49, 3, 0, 66000, 0))).toEqual({
+      segs: sq(48, 2, 49, 3, 0, 66000, 0),
+      grew: true,
+    });
+    // either order gives the same lines
+    expect(mergeFir(sq(48, 2, 49, 3, 0, 66000, 0), low)).toEqual({
+      segs: sq(48, 2, 49, 3, 0, 66000, 0),
+      grew: false,
+    });
+  });
+  it("a new sector on a loaded line traced the other way: the loaded line takes its number", () => {
+    const E = [
+      [48, 3, 49, 3, 0, 19500, 0], // the loaded east side, south to north here, lower band
+      [49, 3, 49, 4, 0, 19500, 0],
+      [49, 4, 48, 4, 0, 19500, 0],
+      [48, 4, 48, 3, 0, 19500, 0],
+    ];
+    const r = mergeFir(base, E);
+    expect(r.segs.length).toBe(7);
+    expect(r.segs[2]).toEqual([49, 3, 48, 3, 0, 66000, 0, 1]);
+    expect(r.segs.slice(4)).toEqual(E.slice(1).map((sg) => [...sg.slice(0, 6), 1]));
+    for (const [lat, lon, want] of [
+      [48.5, 2.5, true],
+      [48.5, 3.5, true],
+      [48.5, 4.5, false],
+      [49.5, 3, false],
+    ] as [number, number, boolean][])
+      expect(insideFir({ lat, lon }, r.segs)).toBe(want);
+    expect(mergeFir(r.segs, E).grew).toBe(false);
+    expect(mergeFir(r.segs, backwards(E)).grew).toBe(false);
+  });
+  it("a loaded sector again, some of its lines apart in level: those lines are stored, under a new number", () => {
+    const low = sq(48, 2, 49, 3, 0, 5000, 0);
+    const add = [
+      ...sq(48, 2, 49, 3, 0, 5000, 0).slice(0, 2),
+      ...sq(48, 2, 49, 3, 19500, 66000, 0).slice(2),
+    ];
+    const r = mergeFir(low, add);
+    expect(r.segs).toEqual([
+      [48, 2, 49, 2, 0, 5000, 0, 1],
+      [49, 2, 49, 3, 0, 5000, 0, 1],
+      [49, 3, 48, 3, 0, 5000, 0],
+      [48, 3, 48, 2, 0, 5000, 0],
+      [49, 3, 48, 3, 19500, 66000, 1],
+      [48, 3, 48, 2, 19500, 66000, 1],
+    ]);
+    expect(insideFir({ lat: 48.5, lon: 2.5 }, r.segs)).toBe(true);
+    expect(insideFir({ lat: 48.5, lon: 3.5 }, r.segs)).toBe(false);
+    expect(mergeFir(r.segs, add).grew).toBe(false);
+  });
+  it("a line of an open sector: covered, it changes nothing; reaching further, it widens the loaded line", () => {
+    expect(mergeFir(base, [[49, 2, 48, 2, 0, 19500]])).toEqual({ segs: base, grew: false });
+    const r = mergeFir(base, [[48, 2, 49, 2, 0, 99000]]);
+    expect(r.segs).toEqual([[48, 2, 49, 2, 0, 99000, 0], ...base.slice(1)]);
+    // a new line of an open sector is a line to cross, with no sector number
+    expect(mergeFir(base, [[50, 2, 51, 2, 0, 19500]]).segs).toEqual([
+      ...base,
+      [50, 2, 51, 2, 0, 19500],
+    ]);
+  });
+  it("a second line is not widened when one of the loaded lines already has the band", () => {
+    const two = [
+      [48, 2, 49, 2, 0, 19500, 0],
+      [48, 2, 49, 2, 19500, 66000, 1],
+    ];
+    // touches the first line's band, lies within the second's: nothing to do
+    expect(mergeFir(two, [[48, 2, 49, 2, 19500, 30000]])).toEqual({ segs: two, grew: false });
+  });
+
+  // Made-up line soups: whatever the files hold, the three readers get from the
+  // merged outline what they get from the two files side by side.
+  it("holds for any pair of outlines (seeded)", () => {
+    let seed = 20261211;
+    const rnd = (n: number) => {
+      // mulberry32: whole-number maths that stays inside 32 bits
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % n;
+    };
+    const bands = [
+      [0, 19500],
+      [0, 66000],
+      [19500, 66000],
+      [5000, 24500],
+      [0, 5000],
+    ];
+    const pt = () => [47 + rnd(4), 1 + rnd(4)];
+    const soup = (sectors: number) => {
+      const segs: number[][] = [];
+      const n = 3 + rnd(9);
+      for (let i = 0; i < n; i++) {
+        const [a, b] = [pt(), pt()];
+        if (a[0] === b[0] && a[1] === b[1]) continue;
+        const ords = [...new Set(Array.from({ length: rnd(3) }, () => rnd(sectors) * 2))];
+        segs.push([...a, ...b, ...bands[rnd(bands.length)], ...ords]);
+      }
+      return segs;
+    };
+    const levels = [0, 2500, 5000, 12000, 19500, 22000, 24500, 40000, 66000];
+    let runs = 0,
+      dropped = 0;
+    for (let t = 0; t < 400; t++) {
+      const a = soup(3);
+      // half the time the second file is the first one again in part, flipped or narrowed
+      const b =
+        t % 2
+          ? soup(3)
+          : [
+              ...backwards(a).map((sg) =>
+                rnd(2) ? sg : [...sg.slice(0, 4), 0, 5000, ...sg.slice(6)],
+              ),
+              ...soup(2),
+            ];
+      const m = mergeFir(a, b);
+      // loaded lines stay where they were: same ends, their numbers first, a band that only widens
+      a.forEach((sg, i) => {
+        const now = m.segs[i];
+        expect(now.slice(0, 4)).toEqual(sg.slice(0, 4));
+        expect(now.slice(6, sg.length)).toEqual(sg.slice(6));
+        expect(now[4] <= sg[4] && sg[5] <= now[5]).toBe(true);
+      });
+      for (let lat = 46.5; lat < 52; lat += 0.5)
+        for (let lon = 0.5; lon < 6; lon += 0.5) {
+          const p = { lat, lon };
+          if (insideFir(p, m.segs) !== (insideFir(p, a) || insideFir(p, b)))
+            throw new Error(`inside differs at ${lat},${lon} in run ${t}`);
+        }
+      for (const ft of levels) expect(linesAt(m.segs, ft)).toEqual(linesAt([...a, ...b], ft));
+      expect(mergeFir(m.segs, b).grew).toBe(false);
+      expect(mergeFir(m.segs, a).grew).toBe(false);
+      expect(m.grew).toBe(JSON.stringify(m.segs) !== JSON.stringify(a));
+      // no line is stored that a loaded line could have been: same ends, bands that meet
+      for (const sg of m.segs.slice(a.length))
+        expect(
+          a.some(
+            (o) =>
+              linesAt([o], o[4])[0] === linesAt([sg], sg[4])[0] && o[4] <= sg[5] && sg[4] <= o[5],
+          ),
+        ).toBe(false);
+      dropped += a.length + b.length - m.segs.length;
+      runs++;
+    }
+    expect(runs).toBe(400);
+    expect(dropped).toBeGreaterThan(500); // the cases above do meet lines that are loaded
+  });
+});
+
+// A file whose first sector is open (one border has no traced line): its number
+// is used up, so the closed sector after it is 1 and the numbers are sparse.
+const SPARSE_ESE = () =>
+  parseESE(
+    eseText({
+      airspace: [
+        "SECTORLINE:O1",
+        `COORD:${dms(50, "N", "S", 3)}:${dms(2, "E", "W", 3)}`,
+        `COORD:${dms(51, "N", "S", 3)}:${dms(2, "E", "W", 3)}`,
+        "SECTOR:LFFF·OPEN·000·195:00000:19500",
+        "OWNER:XX",
+        "BORDER:O1:CIRCLE9",
+        sector("LFFF", "A", [48, 2, 49, 3]),
+      ],
+    }),
+  ) as EseData;
+
+describe("sector numbers need not start at 0 nor follow on", () => {
+  it("one such file through the merge is the parser's result", () => {
+    const x = SPARSE_ESE();
+    expect(x.firBounds.LFFF.map((sg) => sg.slice(6))).toEqual([[], [1], [1], [1], [1]]);
+    expect(JSON.stringify(combineEse(emptyEse(), [x]).data)).toBe(JSON.stringify(x));
+    expect(combineEse(x, [SPARSE_ESE()]).data).toEqual(x);
+  });
+  it("new sectors are numbered after the HIGHEST loaded number, and loaded ones keep theirs", () => {
+    const x = SPARSE_ESE().firBounds.LFFF;
+    const m = mergeFir(x, B_ESE().firBounds.LFFF); // B: A's square again (0) and square B (1)
+    expect(m.segs.slice(0, x.length)).toEqual(x);
+    expect(m.segs.slice(x.length).map((sg) => sg.slice(6))).toEqual([[2], [2], [2], [2]]);
+    expect(insideFir({ lat: 49.25, lon: 3.25 }, m.segs)).toBe(true);
+  });
+});
+
+describe("keys: every part of a key counts", () => {
+  it("runways: airport and both idents", () => {
+    const r = mergeSct(
+      parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27")] })),
+      parseSectorFile(
+        sctText({
+          runways: [
+            rwy("LFAA", "09", "27"),
+            rwy("LFAB", "09", "27"), // the same idents at another airport
+            rwy("LFAA", "09L", "27R"), // a second runway of the loaded airport
+            rwy("LFAA", "09", "27R"),
+            rwy("LFAA", "09L", "27"),
+          ],
+        }),
+      ),
+    );
+    expect(r.data.runways.map((x) => `${x.airport} ${x.ident1}/${x.ident2}`)).toEqual([
+      "LFAA 09/27",
+      "LFAB 09/27",
+      "LFAA 09L/27R",
+      "LFAA 09/27R",
+      "LFAA 09L/27",
+    ]);
+    expect(r.stats.runways).toEqual({ before: 1, added: 4, already: 1, total: 5 });
+  });
+  it("positions: callsign and frequency", () => {
+    const base = parseESE(eseText({ positions: [position("LFFF_CTR", "128.100")] })) as EseData;
+    const add = parseESE(
+      eseText({
+        positions: [
+          position("LFFF_CTR", "128.100"),
+          position("LFFF_CTR", "132.000"), // the callsign on another frequency
+          position("LFEE_CTR", "128.100"), // another callsign on the frequency
+        ],
+      }),
+    ) as EseData;
+    const r = mergeEse(base, add);
+    expect(r.data.positions.map((p) => `${p.callsign} ${p.freq}`)).toEqual([
+      "LFFF_CTR 128.100",
+      "LFFF_CTR 132.000",
+      "LFEE_CTR 128.100",
+    ]);
+    expect(r.stats.positions).toEqual({ before: 1, added: 2, already: 1, total: 3 });
+  });
+  it("STARs: airport, runway, name, points", () => {
+    const base = parseESE(
+      eseText({ stars: [star("LFAA", "09", "ALPHA1A", "ALPHA BRAVO")] }),
+    ) as EseData;
+    const add = parseESE(
+      eseText({
+        stars: [
+          star("LFAA", "09", "ALPHA1A", "ALPHA BRAVO"),
+          star("LFAB", "09", "ALPHA1A", "ALPHA BRAVO"), // another airport
+          star("LFAA", "27", "ALPHA1A", "ALPHA BRAVO"), // another runway
+          star("LFAA", "09", "ALPHA2A", "ALPHA BRAVO"), // another name
+          star("LFAA", "09", "ALPHA1A", "ALPHA CHARL"), // other points
+        ],
+      }),
+    ) as EseData;
+    const r = mergeEse(base, add);
+    expect(r.data.stars.map((x) => `${x.airport}/${x.runway}/${x.name}/${x.waypoints[1]}`)).toEqual(
+      [
+        "LFAA/09/ALPHA1A/BRAVO",
+        "LFAB/09/ALPHA1A/BRAVO",
+        "LFAA/27/ALPHA1A/BRAVO",
+        "LFAA/09/ALPHA2A/BRAVO",
+        "LFAA/09/ALPHA1A/CHARL",
+      ],
+    );
+    expect(r.stats.stars).toEqual({ before: 1, added: 4, already: 1, total: 5 });
+  });
+  it("COPX: the whole line — fix, level, sectors", () => {
+    const one = copx("ALPHA", "LFFF·A·000·195", "LFEE·E·000·195", "FL150");
+    const base = parseESE(eseText({ airspace: [one] })) as EseData;
+    const add = parseESE(
+      eseText({
+        airspace: [
+          one,
+          copx("ALPHA", "LFFF·A·000·195", "LFEE·E·000·195", "FL170"), // another level
+          copx("ALPHA", "LFFF·A·000·195", "LFBB·X·000·195", "FL150"), // another FIR pair
+          copx("ALPHA", "LFFF·A·195·660", "LFEE·E·000·195", "FL150"), // another band
+          copx("BRAVO", "LFFF·A·000·195", "LFEE·E·000·195", "FL150"), // another fix
+        ],
+      }),
+    ) as EseData;
+    const r = mergeEse(base, add);
+    expect(r.stats.copx).toEqual({ before: 1, added: 4, already: 1, total: 5 });
+    expect(r.data.copx.map((c) => `${c.fix} ${c.level} ${c.toFir} ${c.fromLower}`)).toEqual([
+      "ALPHA 15000 LFEE 0",
+      "ALPHA 17000 LFEE 0",
+      "ALPHA 15000 LFBB 0",
+      "ALPHA 15000 LFEE 19500",
+      "BRAVO 15000 LFEE 0",
+    ]);
+  });
+  it("gates: airport, label and place", () => {
+    const base = parseESE(eseText({ gates: [gate("LFAA", "A1", 48.1, 2.1)] })) as EseData;
+    const add = parseESE(
+      eseText({
+        gates: [
+          gate("LFAA", "A1", 48.1, 2.1),
+          gate("LFAA", "A1", 48.2, 2.1), // the label at another place
+          gate("LFAA", "A2", 48.1, 2.1), // another label at the place
+          gate("LFAB", "A1", 48.1, 2.1), // another airport
+        ],
+      }),
+    ) as EseData;
+    const r = mergeEse(base, add);
+    expect(r.data.gates.map((g) => `${g.icao}:${g.label}:${g.lat.toFixed(1)}`)).toEqual([
+      "LFAA:A1:48.1",
+      "LFAA:A1:48.2",
+      "LFAA:A2:48.1",
+      "LFAB:A1:48.1",
+    ]);
+    expect(r.stats.gates).toEqual({ before: 1, added: 3, already: 1, total: 4 });
+  });
+});
+
+describe("what differs from loaded data, and what differs between the new files", () => {
+  const wp = (name: string, lat: number, lon: number) => ({ name, lat, lon, type: "FIXES" });
+  const apt = (name: string, lat: number, lon: number) => ({ name, lat, lon, type: "AIRPORT" });
+  const base: SctData = {
+    waypoints: [wp("LOADD", 48, 2)],
+    airports: [apt("LFAA", 48, 2)],
+    runways: [],
+  };
+  const f1: SctData = {
+    waypoints: [wp("LOADD", 40, 2), wp("NEWWW", 44, 0)],
+    airports: [apt("LFAA", 40, 2), apt("LFNW", 44, 0)],
+    runways: [],
+  };
+  const f2: SctData = {
+    waypoints: [wp("NEWWW", 50, 5), wp("LOADD", 41, 2)],
+    airports: [apt("LFNW", 50, 5)],
+    runways: [],
+  };
+  it("a batch onto loaded data keeps the two apart", () => {
+    const r = combineSct(base, [f1, f2]);
+    expect(r.stats.elsewhere).toEqual(["LOADD"]); // the loaded fix stays
+    expect(r.stats.between).toEqual(["NEWWW"]); // the first new file's stays
+    expect(r.stats.airportsElsewhere).toEqual(["LFAA"]);
+    expect(r.stats.airportsBetween).toEqual(["LFNW"]);
+    expect(r.data.waypoints).toEqual([wp("LOADD", 48, 2), wp("NEWWW", 44, 0)]);
+    expect(r.data.airports).toEqual([apt("LFAA", 48, 2), apt("LFNW", 44, 0)]);
+    expect(r.stats.waypoints).toEqual({ before: 1, added: 1, already: 3, total: 2 });
+  });
+  it("with nothing loaded every difference is between the new files", () => {
+    const r = combineSct(emptySct(), [base, f1, f2]);
+    expect(r.stats.elsewhere).toEqual([]);
+    expect(r.stats.between).toEqual(["LOADD", "NEWWW"]);
+    expect(r.stats.airportsBetween).toEqual(["LFAA", "LFNW"]);
+    // the other order keeps the other fix
+    expect(combineSct(emptySct(), [f2, f1]).data.waypoints[0]).toEqual(wp("NEWWW", 50, 5));
+  });
+  it("a loaded runway the new file gives other ends or headings is named", () => {
+    const loaded = parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27")] }));
+    const same = parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27")] }));
+    const moved = parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27", 48.3, 2.4)] }));
+    expect(mergeSct(loaded, same).stats.runwaysChanged).toEqual([]);
+    const r = mergeSct(loaded, moved);
+    expect(r.stats.runwaysChanged).toEqual(["LFAA 09/27"]);
+    expect(r.data.runways).toEqual(loaded.runways); // the loaded one stays
+    expect(combineSct(loaded, [moved, moved]).stats.runwaysChanged).toEqual(["LFAA 09/27"]);
+    // two new files that disagree on a runway nobody had loaded: not "loaded with other details"
+    expect(combineSct(emptySct(), [same, moved]).stats.runwaysChanged).toEqual([]);
+  });
+  it("a loaded position the new file gives another name is named", () => {
+    const loaded = parseESE(eseText({ positions: [position("LFFF_CTR", "128.100")] })) as EseData;
+    const renamed = parseESE(
+      eseText({ positions: ["LFFF_CTR:Paris Control:128.100:XX:X:LFXX:CTR:-:-:0000:0000"] }),
+    ) as EseData;
+    expect(mergeEse(loaded, clone(loaded)).stats.positionsChanged).toEqual([]);
+    const r = combineEse(loaded, [renamed]);
+    expect(r.stats.positionsChanged).toEqual(["LFFF_CTR"]);
+    expect(r.data.positions).toEqual(loaded.positions);
+    expect(combineEse(emptyEse(), [loaded, renamed]).stats.positionsChanged).toEqual([]);
+  });
+});
+
+describe("oldEse — ESE data stored before 7.12.0", () => {
+  it("is told by FIR lines without sector numbers, or COPX without climb levels", () => {
+    const now = A_ESE();
+    expect(oldEse(now)).toBe(false);
+    expect(oldEse(clone(now))).toBe(false); // after storage too
+    const lines = clone(now);
+    for (const f of Object.keys(lines.firBounds))
+      lines.firBounds[f] = lines.firBounds[f].map((sg) => sg.slice(0, 6));
+    expect(oldEse(lines)).toBe(true);
+    const older = clone(now);
+    for (const f of Object.keys(older.firBounds))
+      older.firBounds[f] = older.firBounds[f].map((sg) => sg.slice(0, 4));
+    expect(oldEse(older)).toBe(true);
+    const levels = clone(now);
+    levels.copx = levels.copx.map(({ climbLevel, descendLevel, nextFix, ...c }: any) => c);
+    expect(oldEse(levels)).toBe(true);
+  });
+  it("is not said of data that has neither outlines nor COPX, nor of a file with one open sector", () => {
+    expect(oldEse(emptyEse())).toBe(false);
+    expect(oldEse(null)).toBe(false);
+    expect(oldEse({ positions: [{ callsign: "X", freq: "1" }] } as any)).toBe(false);
+    expect(oldEse(SPARSE_ESE())).toBe(false);
+    // a COPX whose levels are not published still carries the key
+    const a = A_ESE();
+    expect(a.copx.every((c) => "climbLevel" in c)).toBe(true);
+  });
+  it("merging into such data is what the deck refuses: the mix would pass for new data", () => {
+    const old = clone(A_ESE());
+    old.firBounds.LFFF = old.firBounds.LFFF.map((sg) => sg.slice(0, 6));
+    old.firBounds.LFEE = old.firBounds.LFEE.map((sg) => sg.slice(0, 6));
+    expect(oldEse(old)).toBe(true);
+    expect(oldEse(mergeEse(old, B_ESE()).data)).toBe(false);
+  });
+});
+
+describe("starsThrough — the procedures a clashing name touches", () => {
+  it("counts the STARs and names their airports once", () => {
+    const stars = B_ESE().stars;
+    expect(starsThrough(stars, ["20LOC"])).toEqual({ count: 1, airports: ["LFAA"] });
+    expect(starsThrough(stars, ["charl", "NEWV"])).toEqual({
+      count: 2,
+      airports: ["LFAA", "LFBA"],
+    });
+    expect(starsThrough(stars, [])).toEqual({ count: 0, airports: [] });
+    expect(starsThrough(stars, ["NOPE"])).toEqual({ count: 0, airports: [] });
+    expect(starsThrough(undefined as any, ["X"])).toEqual({ count: 0, airports: [] });
+  });
+});
+
 describe("several files, and the same file again", () => {
   it("a batch is the files merged one after the other, first file first", () => {
     const one = combineSct(emptySct(), [A_SCT(), B_SCT()]);
     expect(one.data).toEqual(mergeSct(A_SCT(), B_SCT()).data);
     expect(one.stats.waypoints).toEqual({ before: 0, added: 11, already: 4, total: 11 });
-    expect(one.stats.elsewhere).toEqual(["ABC", "20LOC"]);
+    // nothing was loaded: the two files disagree with each other, not with loaded data
+    expect(one.stats.elsewhere).toEqual([]);
+    expect(one.stats.between).toEqual(["ABC", "20LOC"]);
+    expect(one.stats.airportsBetween).toEqual(["LFAA"]);
     const other = combineSct(emptySct(), [B_SCT(), A_SCT()]);
     expect(other.data.waypoints.find((w) => w.name === "ABC").type).toBe("NDB"); // B was first
     expect(other.data.waypoints.length).toBe(one.data.waypoints.length);
@@ -508,6 +1019,64 @@ describe("several files, and the same file again", () => {
     const e = combineEse(A_ESE(), [B_ESE()]);
     expect(e.stats.firs.joined).toEqual(["LFFF"]);
     expect(e.stats.firs.added).toEqual(["LFBB"]);
+  });
+  it("onto loaded data: the loaded lists first and whole, then what is new (written out)", () => {
+    const s = combineSct(A_SCT(), [B_SCT()]);
+    expect(s.data.waypoints.map((w) => `${w.type}:${w.name}`)).toEqual([
+      "VOR:ABC",
+      "VOR:TWICE",
+      "NDB:NB",
+      "FIXES:ALPHA",
+      "FIXES:BRAVO",
+      "FIXES:20LOC",
+      "FIXES:TWICE",
+      "FIXES:SHARE",
+      "VOR:NEWV",
+      "FIXES:CHARL",
+      "FIXES:NEWV",
+    ]);
+    expect(s.data.airports.map((a) => `${a.name}@${a.lat.toFixed(1)}`)).toEqual([
+      "LFAA@48.1",
+      "LFAB@48.6",
+      "LFBA@44.1",
+    ]);
+    expect(s.data.runways.map((r) => `${r.airport} ${r.ident1}`)).toEqual([
+      "LFAA 09",
+      "LFAA 09",
+      "LFAB 04",
+      "LFBA 14",
+      "LFBA 14",
+    ]);
+    expect(s.stats.waypoints).toEqual({ before: 8, added: 3, already: 4, total: 11 });
+    expect(s.stats.airports).toEqual({ before: 2, added: 1, already: 2, total: 3 });
+    expect(s.stats.elsewhere).toEqual(["ABC", "20LOC"]);
+    expect(s.stats.airportsElsewhere).toEqual(["LFAA"]);
+    // three files: `already` adds up over the batch, the clash names are everyone's
+    const three = combineSct(A_SCT(), [B_SCT(), B_SCT()]);
+    expect(three.stats.waypoints).toEqual({ before: 8, added: 3, already: 11, total: 11 });
+    expect(three.stats.elsewhere).toEqual(["ABC", "20LOC"]);
+    expect(three.stats.airportsElsewhere).toEqual(["LFAA"]);
+
+    const e = combineEse(A_ESE(), [B_ESE()]);
+    expect(e.data.positions.map((p) => p.callsign)).toEqual(["LFAA_TWR", "LFFF_CTR", "LFBA_TWR"]);
+    expect(e.data.stars.map((x) => `${x.airport}/${x.name}/${x.waypoints.at(-1)}`)).toEqual([
+      "LFAA/ALPHA1A/20LOC",
+      "LFAA/ALPHA1B/BRAVO",
+      "LFAA/ALPHA1B/CHARL",
+      "LFBA/CHARL1C/NEWV",
+    ]);
+    expect(e.data.copx.map((c) => `${c.fix} ${c.level}`)).toEqual([
+      "ALPHA 15000",
+      "ALPHA 15000",
+      "CHARL 17000",
+    ]);
+    expect(e.data.gates.map((g) => `${g.icao}:${g.label}`)).toEqual([
+      "LFAA:A1",
+      "LFAA:A2",
+      "LFBA:B1",
+    ]);
+    expect(e.stats.copx).toEqual({ before: 2, added: 1, already: 1, total: 3 });
+    expect(e.stats.positionsChanged).toEqual([]);
   });
   it("merging a file that is loaded changes nothing — once or many times", () => {
     const a = A_SCT(),
@@ -608,7 +1177,7 @@ describe.skipIf(!real)("real packages (SBX_SECTORS, SBX_SECTOR_FILES=A,B)", () =
     expect(moved).toBe(0);
     expect(ab.data.waypoints.length).toBeGreaterThan(sct[0].waypoints.length);
   });
-  it("inside a FIR after the merge = inside it in one of the files; no line lost or invented", () => {
+  it("inside a FIR after the merge = inside it in one of the files; no line lost, invented or repeated", () => {
     const { sct, ese } = load();
     const abe = combineEse(ese[0], ese.slice(1)).data;
     const pts: { lat: number; lon: number }[] = sct.flatMap((s) => s.airports);
@@ -617,20 +1186,47 @@ describe.skipIf(!real)("real packages (SBX_SECTORS, SBX_SECTOR_FILES=A,B)", () =
     let checked = 0,
       wrong = 0,
       lost = 0,
-      invented = 0;
+      invented = 0,
+      repeated = 0,
+      levels = 0;
     const k = (s: number[]) => s.slice(0, 6).join(",");
+    const ends = (s: number[]) => linesAt([s], s[4])[0];
     for (const fir of Object.keys(abe.firBounds)) {
+      const got = abe.firBounds[fir];
       const each = ese.map((e) => e.firBounds[fir] || []);
       for (const p of pts) {
         checked++;
-        if (insideFir(p, abe.firBounds[fir]) !== each.some((s) => insideFir(p, s))) wrong++;
+        if (insideFir(p, got) !== each.some((s) => insideFir(p, s))) wrong++;
       }
-      const got = new Set(abe.firBounds[fir].map(k));
+      // every line of every file is there, at every level it has in its file
+      const byEnds = new Map<string, number[][]>();
+      for (const sg of got) byEnds.set(ends(sg), [...(byEnds.get(ends(sg)) || []), sg]);
+      for (const sg of each.flat())
+        if (!(byEnds.get(ends(sg)) || []).some((o) => o[4] <= sg[4] && sg[5] <= o[5])) lost++;
+      // a stored line is a line of one of the files (a first-file line may have a wider band)
       const src = new Set(each.flat().map(k));
-      for (const x of src) if (!got.has(x)) lost++;
-      for (const x of got) if (!src.has(x)) invented++;
+      for (const sg of got.slice(each[0].length)) if (!src.has(k(sg))) invented++;
+      for (const ft of [0, 6000, 12000, 19500, 24500, 30000, 36000, 46000, 66000])
+        if (JSON.stringify(linesAt(got, ft)) !== JSON.stringify(linesAt(each.flat(), ft))) levels++;
+      // …and nothing the first file's outline already is was stored again
+      const first = each[0];
+      const loaded = new Map<string, number[][]>();
+      for (const sg of first) loaded.set(ends(sg), [...(loaded.get(ends(sg)) || []), sg]);
+      for (const sg of got.slice(first.length))
+        if ((loaded.get(ends(sg)) || []).some((o) => o[4] <= sg[5] && sg[4] <= o[5])) repeated++;
+      // the first file's lines are there in place: same ends, a band that only widened
+      first.forEach((sg, i) => {
+        if (got[i].slice(0, 4).join() !== sg.slice(0, 4).join()) invented++;
+        if (!(got[i][4] <= sg[4] && sg[5] <= got[i][5])) lost++;
+      });
     }
     expect(checked).toBeGreaterThan(10000);
-    expect({ wrong, lost, invented }).toEqual({ wrong: 0, lost: 0, invented: 0 });
+    expect({ wrong, lost, invented, repeated, levels }).toEqual({
+      wrong: 0,
+      lost: 0,
+      invented: 0,
+      repeated: 0,
+      levels: 0,
+    });
   });
 });

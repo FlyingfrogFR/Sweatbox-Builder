@@ -41,6 +41,7 @@ import { UpdateDialog } from "./UpdateDialog";
 import { StorageDialog, type StorageReason } from "./StorageDialog";
 import { RouteCheckDialog, type RouteAsk } from "./RouteCheckDialog";
 import { NavLoadDialog, type NavAsk } from "./NavLoadDialog";
+import { storedChars } from "../state/navMerge";
 import { buildRouteCheckCtx, checkPoolEntry, routeError } from "../core/routeCheck";
 import { checkForUpdate, installUpdate, skipVersion, type UpdateInfo } from "../net/updater";
 import type { ExportSettings } from "../core/exportSettings";
@@ -849,14 +850,17 @@ export default function DeckApp() {
               // One call for both kinds, so one navMeta is written: a package
               // dropped whole loads its .sct and its .ese in the same breath.
               const m = { ...navMetaRef.current };
+              const writes: [string, any][] = [];
               if (n.sct) {
                 const d = n.sct.data;
                 setWaypoints(d.waypoints);
                 setAirports(d.airports);
                 setRunways(d.runways);
-                storage.set(KEYS.waypoints, d.waypoints);
-                storage.set(KEYS.airports, d.airports);
-                storage.set(KEYS.runways, d.runways);
+                writes.push(
+                  [KEYS.waypoints, d.waypoints],
+                  [KEYS.airports, d.airports],
+                  [KEYS.runways, d.runways],
+                );
                 m.sctAt = Date.now();
                 m.sctFiles = n.sct.files || [];
               }
@@ -867,17 +871,48 @@ export default function DeckApp() {
                 setCopx(d.copx || []);
                 setFirBounds(d.firBounds || {});
                 setGates(d.gates || []);
-                storage.set(KEYS.positions, d.positions);
-                storage.set(KEYS.stars, d.stars || []);
-                storage.set(KEYS.copx, d.copx || []);
-                storage.set(KEYS.firBounds, d.firBounds || {});
-                storage.set(KEYS.gates, d.gates || []);
+                writes.push(
+                  [KEYS.positions, d.positions],
+                  [KEYS.stars, d.stars || []],
+                  [KEYS.copx, d.copx || []],
+                  [KEYS.firBounds, d.firBounds || {}],
+                  [KEYS.gates, d.gates || []],
+                );
                 m.eseAt = Date.now();
                 m.eseFiles = n.ese.files || [];
               }
+              writes.push([KEYS.navMeta, m]);
               navMetaRef.current = m;
               setNavMeta(m);
-              storage.set(KEYS.navMeta, m);
+              // Stored whole or not at all. The lists that shrink are written
+              // before the ones that grow, so the store never holds more on
+              // the way than it does before or after — a load that fits is not
+              // refused half-way. When one is refused all the same (storage
+              // full), what was written is put back: after a restart the
+              // navdata is the one from before this load, not a mix of the two
+              // under the new file names. STORAGE FULL is open by then, and
+              // its FREE SPACE writes every one of these keys from memory.
+              const plan = writes
+                .map(([k, v]) => {
+                  const was = storage.raw(k);
+                  return { k, v, was, grows: storedChars(v) - (was || "").length };
+                })
+                .sort((a, b) => a.grows - b.grows);
+              const done: typeof plan = [];
+              for (const w of plan) {
+                if (!storage.set(w.k, w.v)) break;
+                done.push(w);
+              }
+              if (done.length < plan.length) {
+                for (const w of done.reverse()) {
+                  if (w.was === null) storage.del(w.k);
+                  else
+                    try {
+                      storage.set(w.k, JSON.parse(w.was));
+                    } catch {}
+                }
+                for (const w of plan) refusedKeys.current.add(w.k);
+              }
             }}
             onResetSct={() => {
               setWaypoints([]);

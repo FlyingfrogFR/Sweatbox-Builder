@@ -7,11 +7,18 @@
 // removes an entry that is already there, and a new entry goes after the ones
 // that are, so every name that resolved before a merge resolves to the same
 // point after it (most readers take the first fix of a name, one takes the
-// last: neither changes its answer, because a loaded name gets no new entry).
-// It is the rule the sector parser applies inside one file — a second fix of
-// the same name is left out — and the real packages need it: procedure points
-// such as 20LOC or CF27 exist once per airport, hundreds of miles apart, in a
-// single file already.
+// last: neither changes its answer, because a loaded name gets no new entry,
+// whatever its type). Inside one section of one file the sector parser does
+// the same — a second fix of a name is left out — and the real packages need
+// it: procedure points such as 20LOC or CF27 exist once per airport, hundreds
+// of miles apart, in a single file already. The merge applies it across
+// sections and files, which is stricter: a loaded VOR keeps a new file's NDB
+// of that name out.
+//
+// The price is that order matters: where two packages give one name two
+// places, the package loaded first wins, and the other one's procedures that
+// run through that name follow the loaded place (starsThrough counts them so
+// the deck can say so before anything is stored).
 //
 // The other property kept on purpose: loading ONE file through here gives
 // exactly what the parser gave (nothing in a file is deduplicated against
@@ -42,13 +49,20 @@ export interface SctStats {
   waypoints: Count;
   airports: Count;
   runways: Count;
-  /** Fix names the new files place somewhere else than the loaded fix of that name. */
+  /** Fix names the new files place somewhere else than the LOADED fix of that name. */
   elsewhere: string[];
-  /** The same for airports. */
+  /** Fix names that are not loaded and that two of the new files place differently. */
+  between: string[];
+  /** The same two lists for airports. */
   airportsElsewhere: string[];
+  airportsBetween: string[];
+  /** Loaded runways ("LFAA 09/27") the new files give other ends or headings. */
+  runwaysChanged: string[];
 }
 export interface EseStats {
   positions: Count;
+  /** Loaded positions (callsigns) the new files give another name or type. */
+  positionsChanged: string[];
   stars: Count;
   copx: Count;
   gates: Count;
@@ -71,8 +85,9 @@ export const emptyEse = (): EseData => ({
   firBounds: {},
 });
 
-/** Two fixes of one name closer than this are the same fix (packages round differently). */
-export const SAME_PLACE_NM = 0.5;
+/** Two fixes of one name closer than this are the same fix: files round to the
+ *  second at worst (about 30 m), and a fix that really moved moved further. */
+export const SAME_PLACE_NM = 0.05;
 
 const up = (s: any) => String(s ?? "").toUpperCase();
 const count = (before: number, total: number, already: number): Count => ({
@@ -82,17 +97,36 @@ const count = (before: number, total: number, already: number): Count => ({
   total,
 });
 
-/** `base` plus the entries of `add` whose key no entry of `base` has. */
-function addNew(base: any[], add: any[], key: (x: any) => string) {
-  const have = new Set<string>();
-  for (const x of base) have.add(key(x));
+/** `base` plus the entries of `add` whose key no entry of `base` has. With
+ *  `tell`, also the keys that are there with other details than the new entry's. */
+function addNew(base: any[], add: any[], key: (x: any) => string, tell = false) {
+  const have = new Map<string, any[]>();
+  for (const x of base) {
+    const k = key(x);
+    const l = have.get(k);
+    if (l) l.push(x);
+    else have.set(k, [x]);
+  }
   const list = base.slice();
+  const changed: string[] = [];
+  const told = new Set<string>();
   let already = 0;
   for (const x of add) {
-    if (have.has(key(x))) already++;
-    else list.push(x);
+    const k = key(x);
+    const there = have.get(k);
+    if (!there) {
+      list.push(x);
+      continue;
+    }
+    already++;
+    if (!tell || told.has(k)) continue;
+    const j = JSON.stringify(x);
+    if (there.every((o) => JSON.stringify(o) !== j)) {
+      told.add(k);
+      changed.push(k);
+    }
   }
-  return { list, count: count(base.length, list.length, already) };
+  return { list, count: count(base.length, list.length, already), changed };
 }
 
 /** The same by NAME, saying which names the new file places somewhere else. */
@@ -151,18 +185,33 @@ const COPX_FIELDS = [
 const copxKey = (c: any) => COPX_FIELDS.map((f) => String(c?.[f] ?? "")).join("|");
 const gateKey = (g: any) => `${up(g?.icao)}|${g?.label}|${g?.lat}|${g?.lon}`;
 
-export function mergeSct(base: SctData, add: SctData): { data: SctData; stats: SctStats } {
+const runwayLabel = (key: string) => {
+  const [apt, a, b] = key.split("|");
+  return `${apt} ${a}/${b}`;
+};
+const positionLabel = (key: string) => key.slice(0, key.lastIndexOf(":"));
+
+function sctStep(base: SctData, add: SctData) {
   const w = addNamed(base.waypoints || [], add.waypoints || []);
   const a = addNamed(base.airports || [], add.airports || []);
-  const r = addNew(base.runways || [], add.runways || [], runwayKey);
+  const r = addNew(base.runways || [], add.runways || [], runwayKey, true);
+  return { data: { waypoints: w.list, airports: a.list, runways: r.list } as SctData, w, a, r };
+}
+
+/** One file onto loaded data: every difference it reports is against `base`. */
+export function mergeSct(base: SctData, add: SctData): { data: SctData; stats: SctStats } {
+  const s = sctStep(base, add);
   return {
-    data: { waypoints: w.list, airports: a.list, runways: r.list },
+    data: s.data,
     stats: {
-      waypoints: w.count,
-      airports: a.count,
-      runways: r.count,
-      elsewhere: w.elsewhere,
-      airportsElsewhere: a.elsewhere,
+      waypoints: s.w.count,
+      airports: s.a.count,
+      runways: s.r.count,
+      elsewhere: s.w.elsewhere,
+      between: [],
+      airportsElsewhere: s.a.elsewhere,
+      airportsBetween: [],
+      runwaysChanged: s.r.changed.map(runwayLabel),
     },
   };
 }
@@ -176,50 +225,93 @@ export function mergeSct(base: SctData, add: SctData): { data: SctData; stats: S
 // sectors are renumbered after the loaded ones, and the two outlines then sit
 // side by side: a point is inside when either file says so.
 //
-// A new sector traced by exactly the lines of a loaded one is that sector
-// again (the parser makes the same call for a stack of sectors sharing one
-// outline) and brings nothing. A new line identical to a loaded one — same
-// ends, same level band — is not stored twice: the loaded line takes its
-// sectors. That is exact for both readers: the crossing scan looks at ends and
-// band only, and insideFir counts a line once per sector it carries.
-const segKey = (sg: number[]) => sg.slice(0, 6).join(",");
+// What a file brings that the loaded outline already has is NOT stored again:
+// the generator takes its direction reference from the mean of every line's
+// ends, so a repeated line would move it — and change which aircraft an ENTRY
+// DIRECTION rule picks — although the FIR itself did not change.
+//
+//  · A line is the loaded line when it has the same two ends, traced either
+//    way, and the two level bands overlap or touch. The band is the hull over
+//    the sectors a file carries, so a package that covers a FIR only in part
+//    gives the same line a narrower band: the loaded line then keeps its band,
+//    or is widened to the two bands together (which adds no level neither file
+//    has), and takes the new sectors' numbers. Only bands that are apart make
+//    a second line.
+//  · A sector whose lines have exactly the ends of a loaded sector's, each of
+//    them a loaded line in that sense, is that sector again and brings no
+//    number (the parser makes the same call for a stack of sectors sharing
+//    one outline).
+//
+// A loaded line therefore keeps its ends, its place in the list and its sector
+// numbers; its band can only widen. That is exact for the readers: the
+// crossing scan (firstBoundaryHit) looks at ends and band only, never at
+// direction; insideFir counts a line once per sector number it carries,
+// whichever way it runs. And the outline comes out the same whichever of two
+// packages was loaded first.
+const endsKey = (sg: number[]) => {
+  const a = `${sg[0]},${sg[1]}`,
+    b = `${sg[2]},${sg[3]}`;
+  return sg[0] < sg[2] || (sg[0] === sg[2] && sg[1] <= sg[3]) ? `${a};${b}` : `${b};${a}`;
+};
+/** `sg`'s level band lies within `of`'s. */
+const bandWithin = (sg: number[], of: number[]) => of[4] <= sg[4] && sg[5] <= of[5];
+/** The two bands overlap or touch: together they are one band, with no level added. */
+const bandsMeet = (a: number[], b: number[]) => a[4] <= b[5] && b[4] <= a[5];
 
-/** For each sector number, the lines that carry it. */
+/** For each sector number: the indices of the lines that carry it, and its outline. */
 function sectorOutlines(segs: number[][]) {
-  const lines = new Map<number, string[]>();
-  for (const sg of segs) {
-    if (sg.length <= 6) continue;
-    const k = segKey(sg);
-    for (let i = 6; i < sg.length; i++) {
-      const l = lines.get(sg[i]);
-      if (l) l.push(k);
-      else lines.set(sg[i], [k]);
+  const lines = new Map<number, number[]>();
+  segs.forEach((sg, i) => {
+    for (let k = 6; k < sg.length; k++) {
+      const l = lines.get(sg[k]);
+      if (l) l.push(i);
+      else lines.set(sg[k], [i]);
     }
-  }
-  const out = new Map<number, string>();
-  for (const [ord, l] of lines) out.set(ord, l.sort().join("|"));
+  });
+  const out = new Map<number, { lines: number[]; outline: string }>();
+  for (const [ord, l] of lines)
+    out.set(ord, {
+      lines: l,
+      outline: l
+        .map((i) => endsKey(segs[i]))
+        .sort()
+        .join("|"),
+    });
   return out;
 }
 
 /** One FIR's outline from two files. `grew` is false when the new file added nothing. */
 export function mergeFir(base: number[][], add: number[][]): { segs: number[][]; grew: boolean } {
-  const known = new Set(sectorOutlines(base).values());
-  let next = 0;
-  for (const sg of base) for (let i = 6; i < sg.length; i++) next = Math.max(next, sg[i] + 1);
-  // new file's sector number -> its number here; absent = that outline is loaded
-  const renumber = new Map<number, number>();
-  const incoming = [...sectorOutlines(add).entries()].sort((a, b) => a[0] - b[0]);
-  for (const [ord, outline] of incoming) if (!known.has(outline)) renumber.set(ord, next++);
-
   const segs = base.map((sg) => sg.slice());
   // Only LOADED lines are looked up: two identical lines inside the new file
   // stay two, as the parser gave them.
-  const at = new Map<string, number>();
+  const at = new Map<string, number[]>();
   const whole = new Set<string>(); // lines with no level band (navdata saved long ago)
-  segs.forEach((sg, i) => {
-    if (sg.length < 6) whole.add(sg.join(","));
-    else if (!at.has(segKey(sg))) at.set(segKey(sg), i);
+  base.forEach((sg, i) => {
+    if (sg.length < 6) return void whole.add(sg.join(","));
+    const k = endsKey(sg);
+    const l = at.get(k);
+    if (l) l.push(i);
+    else at.set(k, [i]);
   });
+  /** The loaded line this one is: one that has its band already, else one whose band meets it. */
+  const loadedLine = (sg: number[]) => {
+    const same = at.get(endsKey(sg)) || [];
+    const i = same.find((j) => bandWithin(sg, segs[j]));
+    return i !== undefined ? i : same.find((j) => bandsMeet(sg, segs[j]));
+  };
+
+  const known = new Set([...sectorOutlines(base).values()].map((s) => s.outline));
+  let next = 0;
+  for (const sg of base) for (let i = 6; i < sg.length; i++) next = Math.max(next, sg[i] + 1);
+  // new file's sector number -> its number here; absent = that sector is loaded
+  const renumber = new Map<number, number>();
+  const incoming = [...sectorOutlines(add).entries()].sort((a, b) => a[0] - b[0]);
+  for (const [ord, s] of incoming) {
+    const loaded = known.has(s.outline) && s.lines.every((i) => loadedLine(add[i]) !== undefined);
+    if (!loaded) renumber.set(ord, next++);
+  }
+
   let grew = false;
   for (const sg of add) {
     if (sg.length < 6) {
@@ -234,12 +326,20 @@ export function mergeFir(base: number[][], add: number[][]): { segs: number[][];
       const n = renumber.get(sg[i]);
       if (n !== undefined) ords.push(n);
     }
-    const i = at.get(segKey(sg));
+    const i = loadedLine(sg);
     if (i === undefined) {
       segs.push([...sg.slice(0, 6), ...ords]);
       grew = true;
-    } else if (ords.length) {
-      segs[i].push(...ords);
+      continue;
+    }
+    const line = segs[i];
+    if (!bandWithin(sg, line)) {
+      line[4] = Math.min(line[4], sg[4]);
+      line[5] = Math.max(line[5], sg[5]);
+      grew = true;
+    }
+    if (ords.length) {
+      line.push(...ords);
       grew = true;
     }
   }
@@ -269,16 +369,30 @@ export function mergeFirBounds(
   return { bounds, added, joined };
 }
 
-export function mergeEse(base: EseData, add: EseData): { data: EseData; stats: EseStats } {
-  const p = addNew(base.positions || [], add.positions || [], positionKey);
+function eseStep(base: EseData, add: EseData) {
+  const p = addNew(base.positions || [], add.positions || [], positionKey, true);
   const s = addNew(base.stars || [], add.stars || [], starKey);
   const c = addNew(base.copx || [], add.copx || [], copxKey);
   const g = addNew(base.gates || [], add.gates || [], gateKey);
   const f = mergeFirBounds(base.firBounds || {}, add.firBounds || {});
+  const data: EseData = {
+    positions: p.list,
+    stars: s.list,
+    copx: c.list,
+    gates: g.list,
+    firBounds: f.bounds,
+  };
+  return { data, p, s, c, g, f };
+}
+
+/** One file onto loaded data: every difference it reports is against `base`. */
+export function mergeEse(base: EseData, add: EseData): { data: EseData; stats: EseStats } {
+  const { data, p, s, c, g, f } = eseStep(base, add);
   return {
-    data: { positions: p.list, stars: s.list, copx: c.list, gates: g.list, firBounds: f.bounds },
+    data,
     stats: {
       positions: p.count,
+      positionsChanged: p.changed.map(positionLabel),
       stars: s.count,
       copx: c.count,
       gates: g.count,
@@ -310,32 +424,45 @@ export function combineSct(base: SctData, files: SctData[]): { data: SctData; st
     airports: base.airports || [],
     runways: base.runways || [],
   };
-  const steps: SctStats[] = [];
+  // A difference with what is LOADED and one between two of the new files are
+  // not the same thing to tell: in the first the loaded entry stays, in the
+  // second the first new file's does.
+  const loadedFix = new Set(data.waypoints.map((w) => up(w?.name)));
+  const loadedApt = new Set(data.airports.map((a) => up(a?.name)));
+  const loadedRwy = new Set(data.runways.map(runwayKey));
+  const steps: ReturnType<typeof sctStep>[] = [];
   for (const f of files) {
-    const m = mergeSct(data, f);
+    const m = sctStep(data, f);
     data = m.data;
-    steps.push(m.stats);
+    steps.push(m);
   }
+  const fixes = uniq(steps.flatMap((s) => s.w.elsewhere));
+  const apts = uniq(steps.flatMap((s) => s.a.elsewhere));
   return {
     data,
     stats: {
       waypoints: sumCount(
         (base.waypoints || []).length,
         data.waypoints.length,
-        steps.map((s) => s.waypoints),
+        steps.map((s) => s.w.count),
       ),
       airports: sumCount(
         (base.airports || []).length,
         data.airports.length,
-        steps.map((s) => s.airports),
+        steps.map((s) => s.a.count),
       ),
       runways: sumCount(
         (base.runways || []).length,
         data.runways.length,
-        steps.map((s) => s.runways),
+        steps.map((s) => s.r.count),
       ),
-      elsewhere: uniq(steps.flatMap((s) => s.elsewhere)),
-      airportsElsewhere: uniq(steps.flatMap((s) => s.airportsElsewhere)),
+      elsewhere: fixes.filter((n) => loadedFix.has(n)),
+      between: fixes.filter((n) => !loadedFix.has(n)),
+      airportsElsewhere: apts.filter((n) => loadedApt.has(n)),
+      airportsBetween: apts.filter((n) => !loadedApt.has(n)),
+      runwaysChanged: uniq(steps.flatMap((s) => s.r.changed))
+        .filter((k) => loadedRwy.has(k))
+        .map(runwayLabel),
     },
   };
 }
@@ -349,46 +476,78 @@ export function combineEse(base: EseData, files: EseData[]): { data: EseData; st
     firBounds: base.firBounds || {},
   };
   const before = Object.keys(data.firBounds);
-  const steps: EseStats[] = [];
+  const loadedPos = new Set(data.positions.map(positionKey));
+  const steps: ReturnType<typeof eseStep>[] = [];
   for (const f of files) {
-    const m = mergeEse(data, f);
+    const m = eseStep(data, f);
     data = m.data;
-    steps.push(m.stats);
+    steps.push(m);
   }
   const was = new Set(before);
-  const firsAdded = uniq(steps.flatMap((s) => s.firs.added));
   return {
     data,
     stats: {
       positions: sumCount(
         (base.positions || []).length,
         data.positions.length,
-        steps.map((s) => s.positions),
+        steps.map((s) => s.p.count),
       ),
+      positionsChanged: uniq(steps.flatMap((s) => s.p.changed))
+        .filter((k) => loadedPos.has(k))
+        .map(positionLabel),
       stars: sumCount(
         (base.stars || []).length,
         data.stars.length,
-        steps.map((s) => s.stars),
+        steps.map((s) => s.s.count),
       ),
       copx: sumCount(
         (base.copx || []).length,
         data.copx.length,
-        steps.map((s) => s.copx),
+        steps.map((s) => s.c.count),
       ),
       gates: sumCount(
         (base.gates || []).length,
         data.gates.length,
-        steps.map((s) => s.gates),
+        steps.map((s) => s.g.count),
       ),
       firs: {
         before: before.length,
         total: Object.keys(data.firBounds).length,
-        added: firsAdded,
+        added: uniq(steps.flatMap((s) => s.f.added)),
         // a FIR one file of the batch brought and a later one extended is new, not joined
-        joined: uniq(steps.flatMap((s) => s.firs.joined)).filter((f) => was.has(f)),
+        joined: uniq(steps.flatMap((s) => s.f.joined)).filter((f) => was.has(f)),
       },
     },
   };
+}
+
+// ---------- what the deck says before it merges ----------
+/** ESE data stored by a version before 7.12.0: its FIR lines carry no sector
+ *  numbers, or its COPX no climb levels. Nothing can add those afterwards, and
+ *  the readers take ANY new-shape entry as proof that all of it is new (the
+ *  "parsed by an older version" hints go, "inside the FIR" is then judged on
+ *  whatever part a merge brought) — so such data is replaced, never merged
+ *  into. The two tests are the readers' own (routeCheck, RuleEditorSection). */
+export function oldEse(d: Partial<EseData> | null | undefined): boolean {
+  const lines = Object.values(d?.firBounds || {}).flat();
+  if (lines.length && !lines.some((sg) => Array.isArray(sg) && sg.length > 6)) return true;
+  const copx = d?.copx || [];
+  return copx.length > 0 && !copx.some((c) => c && "climbLevel" in c);
+}
+
+/** The STARs that run through one of these fix names, and their airports. */
+export function starsThrough(stars: any[], names: string[]): { count: number; airports: string[] } {
+  const set = new Set(names.map(up));
+  const airports: string[] = [];
+  let count = 0;
+  if (set.size)
+    for (const s of stars || []) {
+      if (!(s?.waypoints || []).some((w: any) => set.has(up(w)))) continue;
+      count++;
+      const a = up(s?.airport);
+      if (a && !airports.includes(a)) airports.push(a);
+    }
+  return { count, airports };
 }
 
 /** Fix names worth showing first: published five-letter names before procedure points. */

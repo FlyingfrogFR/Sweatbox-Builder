@@ -26,7 +26,10 @@ import {
   emptyEse,
   fileList,
   namedFirst,
+  oldEse,
+  starsThrough,
   storedChars,
+  EARLIER,
   type SctData,
   type EseData,
 } from "../state/navMerge";
@@ -49,9 +52,14 @@ const STORAGE_CHARS = 5 * 1024 * 1024;
 const esc = (s: string) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
 const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 const sctHolds = (d: SctData) =>
-  `${d.waypoints.length} waypoints · ${d.airports.length} airports · ${d.runways.length} runways`;
-const eseHolds = (d: EseData) =>
-  `${d.positions.length} positions · ${d.stars.length} STARs · ${d.copx.length} COPX · ${d.gates.length} gates`;
+  `${plural(d.waypoints.length, "waypoint")} · ${plural(d.airports.length, "airport")} · ${plural(d.runways.length, "runway")}`;
+const eseHolds = (d: EseData) => {
+  const firs = Object.keys(d.firBounds || {}).length;
+  return `${plural(d.positions.length, "position")} · ${plural(d.stars.length, "STAR")} · ${d.copx.length} COPX · ${plural(d.gates.length, "gate")}${firs ? ` · ${plural(firs, "FIR outline")}` : ""}`;
+};
+// The file names kept with the navdata; a bundle from elsewhere may hold anything there.
+const listOf = (v: unknown): string[] =>
+  Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && !!x) : [];
 const eseEmpty = (d: EseData) =>
   !d.positions.length &&
   !d.stars.length &&
@@ -180,9 +188,11 @@ function SourceCard({
           <div className="flex gap-2 mt-2">
             <DeckKey
               size="sm"
-              onClick={() => {
+              onClick={async () => {
                 if (!text.trim()) return;
-                onPaste(text);
+                // The text stays until it is loaded: CANCEL in the MERGE or
+                // REPLACE question must not lose it.
+                if ((await onPaste(text)) === false) return;
                 setText("");
                 setPasting(false);
               }}
@@ -330,21 +340,29 @@ export function NavdataSection({
     const names = (l: NavFile[]) => `<b>${esc(l.map((g) => g.name).join(" + "))}</b>`;
     if (plan.sct) {
       const st = plan.sct.stats;
-      const clash = st.elsewhere.length
-        ? ` · ${plural(st.elsewhere.length, "fix name")} at another place: the ${intoSct ? "loaded" : "first file's"} fix stays`
-        : "";
+      // against loaded data the loaded fix stays; between two new files, the first one's
+      const clash =
+        (st.elsewhere.length
+          ? ` · ${plural(st.elsewhere.length, "fix name")} at another place: the loaded fix stays`
+          : "") +
+        (st.between.length
+          ? ` · ${plural(st.between.length, "fix name")} at different places in these files: the first one read stays`
+          : "");
       toast(
         intoSct
-          ? `${names(sct)} merged — +${st.waypoints.added} waypoints · +${st.airports.added} airports · +${st.runways.added} runways${clash}`
+          ? `${names(sct)} merged — +${plural(st.waypoints.added, "waypoint")} · +${plural(st.airports.added, "airport")} · +${plural(st.runways.added, "runway")}${clash}`
           : `${names(sct)} — ${sctHolds(plan.sct.data)}${clash}`,
         "ok",
       );
     }
     if (plan.ese) {
       const st = plan.ese.stats;
+      const firs =
+        (st.firs.added.length ? ` · +${plural(st.firs.added.length, "FIR outline")}` : "") +
+        (st.firs.joined.length ? ` · ${plural(st.firs.joined.length, "FIR outline")} joined` : "");
       toast(
         intoEse
-          ? `${names(ese)} merged — +${st.positions.added} positions · +${st.stars.added} STARs · +${st.copx.added} COPX · +${st.gates.added} gates`
+          ? `${names(ese)} merged — +${plural(st.positions.added, "position")} · +${plural(st.stars.added, "STAR")} · +${st.copx.added} COPX · +${plural(st.gates.added, "gate")}${firs}`
           : `${names(ese)} — ${eseHolds(plan.ese.data)}`,
         "ok",
       );
@@ -356,18 +374,29 @@ export function NavdataSection({
    *  first when data of that kind is already loaded. A file goes by its
    *  extension when it is .sct or .ese (a whole package dropped on either card
    *  sorts itself out) and by the card it landed on otherwise. */
-  async function loadNav(card: NavKind, files: File[], pasted?: string) {
+  async function loadNav(card: NavKind, files: File[], pasted?: string): Promise<boolean> {
     // One load at a time: what is read below is merged into the navdata as it
     // is NOW, and a second load started meanwhile would merge into the same.
-    if (reading.current) return toast("Still reading the previous files", "warn");
+    if (reading.current) {
+      toast("Still reading the previous files", "warn");
+      return false;
+    }
     reading.current = true;
+    let asked: { done: Promise<boolean> };
     try {
-      await readNav(card, files, pasted);
+      asked = await readNav(card, files, pasted);
     } finally {
       reading.current = false;
     }
+    // Resolves once the files are loaded (true) or the question is cancelled.
+    return asked.done;
   }
-  async function readNav(card: NavKind, files: File[], pasted?: string) {
+  async function readNav(
+    card: NavKind,
+    files: File[],
+    pasted?: string,
+  ): Promise<{ done: Promise<boolean> }> {
+    const settled = (v: boolean) => ({ done: Promise.resolve(v) });
     const sources =
       pasted !== undefined
         ? [{ name: PASTED, text: async () => pasted }]
@@ -405,14 +434,20 @@ export function NavdataSection({
         left.push(`${src.name} could not be read (${err?.message || err})`);
       }
     }
-    if (!got.length) return toast(esc(left.join(" · ")) || "Nothing to load", "warn");
+    if (!got.length) {
+      toast(esc(left.join(" · ")) || "Nothing to load", "warn");
+      return settled(false);
+    }
     const sct = got.filter((g) => g.kind === "sct");
     const ese = got.filter((g) => g.kind === "ese");
     const inWay = [sct.length && sctLoaded ? "Sector" : "", ese.length && eseLoaded ? "ESE" : ""]
       .filter(Boolean)
       .join(" and ");
     // Nothing of that kind loaded: there is nothing to ask.
-    if (!inWay) return applyNav("replace", sct, ese, left);
+    if (!inWay) {
+      applyNav("replace", sct, ese, left);
+      return settled(true);
+    }
 
     const m = planNav("merge", sct, ese);
     const r = planNav("replace", sct, ese);
@@ -465,39 +500,115 @@ export function NavdataSection({
     const notes: string[] = [];
     const shown = (l: string[], n = 6) =>
       `${l.slice(0, n).join(", ")}${l.length > n ? `, and ${l.length - n} more` : ""}`;
-    const clash = m.sct ? namedFirst(m.sct.stats.elsewhere) : [];
-    if (clash.length)
+    const is = (n: number) => (n === 1 ? "is" : "are");
+    const one = got.length === 1;
+    const these = one ? "this file" : "these files";
+    const sctFiles = sct.length === 1 ? "file" : "files";
+
+    // ESE data stored before 7.12.0 lacks what the readers go by since, and a
+    // merge would make them take the mix for new data: it can only be replaced.
+    const stale = ese.length > 0 && eseLoaded && oldEse({ copx, firBounds: firBounds || {} });
+    if (stale)
       notes.push(
-        `${plural(clash.length, "fix name")} ${clash.length === 1 ? "is" : "are"} at another place in the new ${sct.length === 1 ? "file" : "files"} (${shown(clash)}). MERGE keeps the loaded fix — the rule inside one sector file too, where procedure points such as 20LOC repeat from airport to airport.`,
+        `The loaded ESE data was stored by a version of the app before 7.12.0: its FIR lines carry no sector numbers and its COPX no climb levels. New data cannot be merged into it without mixing the two, so MERGE is off. REPLACE with every .ese you want loaded, picked together.${
+          sct.length && sctLoaded
+            ? ` To merge the sector ${sctFiles}, load ${sct.length === 1 ? "it" : "them"} on ${sct.length === 1 ? "its" : "their"} own.`
+            : ""
+        }`,
       );
+
+    // Where the new files and the loaded data give one name two places.
+    const clash = m.sct ? namedFirst(m.sct.stats.elsewhere) : [];
+    if (clash.length) {
+      // What it costs: the new files' own procedures through those names.
+      const through = m.ese
+        ? starsThrough(m.ese.data.stars.slice(m.ese.stats.stars.before), clash)
+        : { count: 0, airports: [] };
+      notes.push(
+        `${plural(clash.length, "fix name")} ${is(clash.length)} at another place in the new ${sctFiles} (${shown(clash)}). MERGE keeps the loaded fix of a name, whatever its type; a sector file does the same within itself for procedure points such as 20LOC, which repeat from airport to airport. ${
+          through.count
+            ? `${plural(through.count, "new STAR")} (${shown(through.airports)}) ${through.count === 1 ? "runs" : "run"} through such a name and will follow the loaded place.`
+            : "Procedures of the new package that run through such a name will follow the loaded place."
+        } The package loaded first wins: load first the one whose procedures matter most.`,
+      );
+    }
     const aptClash = m.sct ? m.sct.stats.airportsElsewhere : [];
     if (aptClash.length)
       notes.push(
-        `${plural(aptClash.length, "airport")} ${aptClash.length === 1 ? "is" : "are"} at another place in the new ${sct.length === 1 ? "file" : "files"} (${shown(aptClash)}): MERGE keeps the loaded one.`,
+        `${plural(aptClash.length, "airport")} ${is(aptClash.length)} at another place in the new ${sctFiles} (${shown(aptClash)}): MERGE keeps the loaded one.`,
       );
-    const joined = m.ese ? m.ese.stats.firs.joined : [];
+    const rwys = m.sct ? m.sct.stats.runwaysChanged : [];
+    const poss = m.ese ? m.ese.stats.positionsChanged : [];
+    if (rwys.length || poss.length)
+      notes.push(
+        `${[
+          rwys.length ? `${plural(rwys.length, "runway")} (${shown(rwys, 3)})` : "",
+          poss.length ? `${plural(poss.length, "position")} (${shown(poss, 3)})` : "",
+        ]
+          .filter(Boolean)
+          .join(
+            " and ",
+          )} ${is(rwys.length + poss.length)} loaded with other details than in the new ${one ? "file" : "files"}: MERGE keeps the loaded ${rwys.length + poss.length === 1 ? "one" : "ones"}.`,
+      );
+    // Where the new files disagree among themselves (a REPLACE meets the same).
+    const among = r.sct ? namedFirst(r.sct.stats.between) : [];
+    const aptAmong = r.sct ? r.sct.stats.airportsBetween : [];
+    if (among.length || aptAmong.length)
+      notes.push(
+        `${[
+          among.length ? `${plural(among.length, "fix name")} (${shown(among)})` : "",
+          aptAmong.length ? `${plural(aptAmong.length, "airport")} (${shown(aptAmong)})` : "",
+        ]
+          .filter(Boolean)
+          .join(
+            " and ",
+          )} ${is(among.length + aptAmong.length)} at different places within the new files: of the new files, the first one listed that has the name wins.`,
+      );
+    const joined = m.ese && !stale ? m.ese.stats.firs.joined : [];
     if (joined.length)
       notes.push(
-        `${shown(joined, 8)} ${joined.length === 1 ? "is" : "are"} outlined in both. MERGE keeps both outlines: a point is inside the FIR when either file puts it inside.`,
+        `${shown(joined, 8)} ${is(joined.length)} outlined in both. MERGE keeps both outlines: a point is inside the FIR when either file puts it inside.`,
       );
-    // A file of a name that is already loaded is most likely a newer copy.
-    const loadedNames = new Set<string>([
-      ...(navMeta?.sctFiles || []),
-      ...(navMeta?.eseFiles || []),
-    ]);
+    // A file of a name that is already loaded (as that kind) is most likely a newer copy.
+    const loadedSct = listOf(navMeta?.sctFiles);
+    const loadedEse = listOf(navMeta?.eseFiles);
     const again = got
-      .filter((g) => g.name !== PASTED && loadedNames.has(g.name))
+      .filter(
+        (g) => g.name !== PASTED && (g.kind === "sct" ? loadedSct : loadedEse).includes(g.name),
+      )
       .map((g) => g.name);
     // (a FIR outlined for the first time shows in its row; one that grew is in `joined`)
     const nothingNew = rows.every((x) => x.merge === x.now) && !joined.length;
-    if (nothingNew)
+    const differs = clash.length + aptClash.length + rwys.length + poss.length;
+    if (nothingNew && !stale)
       notes.push(
-        `Everything in ${got.length === 1 ? "this file" : "these files"} is already loaded: MERGE would change nothing.`,
+        differs
+          ? `MERGE would add nothing: every entry of ${these} is loaded already under its name, though not every one with the same details (see above). REPLACE takes ${one ? "this file's" : "these files'"} version.`
+          : `Everything in ${these} is already loaded: MERGE would change nothing.`,
       );
-    else if (again.length)
+    if (again.length && !stale)
       notes.push(
-        `${shown(again, 4)} ${again.length === 1 ? "is" : "are"} in the loaded list already. MERGE adds what this copy has new and keeps everything of the old one, withdrawn fixes included. To refresh a package, pick every file you want loaded together and REPLACE.`,
+        nothingNew
+          ? `${shown(again, 4)} ${is(again.length)} in the loaded list already. To refresh a package, pick every file you want loaded together and REPLACE.`
+          : `${shown(again, 4)} ${is(again.length)} in the loaded list already. MERGE adds what ${again.length === 1 ? "this copy has" : "these copies have"} new and keeps everything of the old ${again.length === 1 ? "one" : "ones"}, entries withdrawn since included. To refresh a package, pick every file you want loaded together and REPLACE.`,
       );
+    const noMerge = stale
+      ? "The loaded ESE data is from before 7.12.0: it can only be replaced"
+      : nothingNew
+        ? `Nothing to add: every entry of ${these} is loaded`
+        : undefined;
+
+    // What REPLACE takes away besides: loaded files that are not among the ones picked.
+    const dropped = (loaded: string[], picked: NavFile[]) =>
+      (loaded.length ? loaded : [EARLIER]).filter(
+        (n) => n === PASTED || n === EARLIER || !picked.some((g) => g.name === n),
+      );
+    const drops = [
+      ...new Set([
+        ...(sct.length && sctLoaded ? dropped(loadedSct, sct) : []),
+        ...(ese.length && eseLoaded ? dropped(loadedEse, ese) : []),
+      ]),
+    ];
 
     // Will it fit? The stored size is known exactly; the room is the webview's.
     const usage = storageUsage();
@@ -510,27 +621,45 @@ export function NavdataSection({
     const kb = (n: number) => Math.round(n / 1024);
     const am = after(m),
       ar = after(r);
-    const caution =
-      am <= STORAGE_CHARS || nothingNew
+    const room = "the roughly 5 MB its storage takes";
+    const lost =
+      "STORAGE FULL would follow and the load would not be kept: after a restart the navdata would be what is loaded now";
+    const caution = noMerge
+      ? ar > STORAGE_CHARS
+        ? `After REPLACE the app would hold about ${kb(ar)} KB, more than ${room}: ${lost}. Free space first — scenarios you no longer need, REWIND history.`
+        : undefined
+      : am <= STORAGE_CHARS
         ? undefined
         : ar > STORAGE_CHARS
-          ? `Either way the app would hold more than the roughly 5 MB its storage takes (about ${kb(am)} KB after MERGE, ${kb(ar)} KB after REPLACE): STORAGE FULL would follow. Free space first — scenarios you no longer need, REWIND history.`
-          : `After MERGE the app would hold about ${kb(am)} KB, more than the roughly 5 MB its storage takes: STORAGE FULL would follow and the navdata would not be kept whole. REPLACE fits (about ${kb(ar)} KB), or free space first.`;
+          ? `Either way the app would hold more than ${room} (about ${kb(am)} KB after MERGE, ${kb(ar)} KB after REPLACE): ${lost}. Free space first — scenarios you no longer need, REWIND history.`
+          : `After MERGE the app would hold about ${kb(am)} KB, more than ${room}: ${lost}. REPLACE fits (about ${kb(ar)} KB), or free space first.`;
 
-    onAskNav({
-      what: `${inWay} data`,
-      files: got.map((g) => ({
-        name: g.name,
-        holds: g.kind === "sct" ? sctHolds(g.data) : eseHolds(g.data),
-      })),
-      rows,
-      notes,
-      left,
-      caution,
-      nothingNew,
-      onMerge: () => applyNav("merge", sct, ese, left, m),
-      onReplace: () => applyNav("replace", sct, ese, left, r),
-    } satisfies NavAsk);
+    return {
+      done: new Promise<boolean>((done) =>
+        onAskNav({
+          what: `${inWay} data`,
+          files: got.map((g) => ({
+            name: g.name,
+            holds: g.kind === "sct" ? sctHolds(g.data) : eseHolds(g.data),
+          })),
+          rows,
+          notes,
+          drops: drops.length ? shown(drops, 6) : undefined,
+          left,
+          caution,
+          noMerge,
+          onMerge: () => {
+            applyNav("merge", sct, ese, left, m);
+            done(true);
+          },
+          onReplace: () => {
+            applyNav("replace", sct, ese, left, r);
+            done(true);
+          },
+          onCancel: () => done(false),
+        } satisfies NavAsk),
+      ),
+    };
   }
   async function loadRamp(files: File[]) {
     let airportCount = 0,
@@ -649,13 +778,13 @@ export function NavdataSection({
         <SourceCard
           title="Sector file (.sct)"
           hint="FIXES · VOR · NDB · AIRPORT · RUNWAY — drop one or several files here"
-          accept=".sct,.txt,text/plain"
+          accept=".sct,.ese,.txt,text/plain"
           loadLabel="LOAD .SCT"
           multiple
           loaded={sctLoaded}
           summary={`${waypoints.length} wpts · ${airports.length} apt · ${runways.length} rwy`}
           parsedAt={fmtTs(navMeta?.sctAt)}
-          files={sctLoaded && (navMeta?.sctFiles || []).join(" + ")}
+          files={sctLoaded && listOf(navMeta?.sctFiles).join(" + ")}
           onFile={(f: File[]) => loadNav("sct", f)}
           onPaste={(t: string) => loadNav("sct", [], t)}
           onClear={onResetSct}
@@ -664,13 +793,13 @@ export function NavdataSection({
         <SourceCard
           title="ESE file (.ese)"
           hint="POSITIONS · SIDSSTARS · COPX · gates — drop one or several files here"
-          accept=".ese,.txt,text/plain"
+          accept=".ese,.sct,.txt,text/plain"
           loadLabel="LOAD .ESE"
           multiple
           loaded={eseLoaded}
           summary={`${positions.length} pos · ${stars.length} STARs · ${copx.length} COPX · ${gates.length} gates`}
           parsedAt={fmtTs(navMeta?.eseAt)}
-          files={eseLoaded && (navMeta?.eseFiles || []).join(" + ")}
+          files={eseLoaded && listOf(navMeta?.eseFiles).join(" + ")}
           onFile={(f: File[]) => loadNav("ese", f)}
           onPaste={(t: string) => loadNav("ese", [], t)}
           onClear={onResetEse}
