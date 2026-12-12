@@ -19,7 +19,7 @@ import { parseRampAgent } from "../core/ramp";
 import { parsePerformance } from "../core/perf";
 import { downloadJsonBundle, readJsonFile, readTextFile } from "../io/bundles";
 import { wrongKindMessage } from "../state/bundleKind";
-import { storage, storageUsage, KEYS } from "../state/storage";
+import { storage, storageUsage, navKeptApart, KEYS } from "../state/storage";
 import {
   combineSct,
   combineEse,
@@ -55,6 +55,7 @@ const PASTED = "pasted text";
 const SCT_KEYS = [KEYS.waypoints, KEYS.airports, KEYS.runways];
 const ESE_KEYS = [KEYS.positions, KEYS.stars, KEYS.copx, KEYS.gates, KEYS.firBounds];
 // What the app's storage takes — the "roughly 5 MB" of StorageDialog, in characters.
+// (Navdata kept apart in IndexedDB, as since 7.16.0, does not count against it.)
 const STORAGE_CHARS = 5 * 1024 * 1024;
 // Toasts take HTML; a file name is not ours.
 const esc = (s: string) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
@@ -737,15 +738,17 @@ export function NavdataSection({
     const room = "the roughly 5 MB its storage takes";
     const lost =
       "STORAGE FULL would follow and the load would not be kept: after a restart the navdata would be what is loaded now";
-    const caution = noMerge
-      ? ar > STORAGE_CHARS
-        ? `After REPLACE the app would hold about ${kb(ar)} KB, more than ${room}: ${lost}. Free space first — scenarios you no longer need, REWIND history.`
-        : undefined
-      : am <= STORAGE_CHARS
-        ? undefined
-        : ar > STORAGE_CHARS
-          ? `Either way the app would hold more than ${room} (about ${kb(am)} KB after MERGE, ${kb(ar)} KB after REPLACE): ${lost}. Free space first — scenarios you no longer need, REWIND history.`
-          : `After MERGE the app would hold about ${kb(am)} KB, more than ${room}: ${lost}. REPLACE fits (about ${kb(ar)} KB), or free space first.`;
+    const caution = navKeptApart()
+      ? undefined
+      : noMerge
+        ? ar > STORAGE_CHARS
+          ? `After REPLACE the app would hold about ${kb(ar)} KB, more than ${room}: ${lost}. Free space first — scenarios you no longer need, REWIND history.`
+          : undefined
+        : am <= STORAGE_CHARS
+          ? undefined
+          : ar > STORAGE_CHARS
+            ? `Either way the app would hold more than ${room} (about ${kb(am)} KB after MERGE, ${kb(ar)} KB after REPLACE): ${lost}. Free space first — scenarios you no longer need, REWIND history.`
+            : `After MERGE the app would hold about ${kb(am)} KB, more than ${room}: ${lost}. REPLACE fits (about ${kb(ar)} KB), or free space first.`;
 
     return {
       done: new Promise<boolean>((done) =>

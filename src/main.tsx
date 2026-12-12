@@ -15,13 +15,17 @@ import "@fontsource/ibm-plex-mono/latin-600.css";
 
 import DeckApp from "./deck/DeckApp";
 import { CrashScreen } from "./deck/CrashScreen";
+import { initStorage } from "./state/storage";
 import "./index.css";
 import "./deck/deck.css";
 
-ReactDOM.createRoot(document.getElementById("root")!).render(
-  <React.StrictMode>
-    <CrashScreen>
-      <DeckApp />
-    </CrashScreen>
-  </React.StrictMode>,
+// The navdata is read from IndexedDB before the deck starts (storage.ts).
+initStorage().finally(() =>
+  ReactDOM.createRoot(document.getElementById("root")!).render(
+    <React.StrictMode>
+      <CrashScreen>
+        <DeckApp />
+      </CrashScreen>
+    </React.StrictMode>,
+  ),
 );

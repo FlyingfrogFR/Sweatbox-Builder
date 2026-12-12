@@ -60,7 +60,12 @@ export function StorageDialog({
         ? `${usage.snapshotKeys} slot${usage.snapshotKeys === 1 ? "" : "s"} — safe to drop`
         : "none",
     ],
-    ["Navdata (SCT / ESE)", usage.navdata, "needed"],
+    [
+      "Navdata (SCT / ESE)",
+      usage.navdata,
+      // (kept in IndexedDB since 7.16.0, where the webview gives it a share of the disk)
+      usage.navApart ? "kept apart — not in this limit" : "needed",
+    ],
     ["Flight-plan pool", usage.pool, ""],
     ...(usage.perf
       ? [
