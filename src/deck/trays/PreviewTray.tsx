@@ -1370,6 +1370,9 @@ export function PreviewTray({
                             key={l.path}
                             role="checkbox"
                             aria-checked={on}
+                            // (a mouse press leaves the focus where it was: Space then
+                            // still plays; a row reached with Tab takes its Space)
+                            onMouseDown={(e) => e.preventDefault()}
                             onClick={() => switchMaps([l.path], !on)}
                             className="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-inset text-left font-mono text-[11px] leading-snug"
                             title={

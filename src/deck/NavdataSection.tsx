@@ -341,6 +341,7 @@ export function NavdataSection({
           named(sct),
           plan.sct.from,
           intoSct,
+          stood(sct),
         ),
       },
       ese: plan.ese && {
@@ -353,6 +354,7 @@ export function NavdataSection({
           named(ese),
           plan.ese.from,
           intoEse,
+          stood(ese),
         ),
       },
     });

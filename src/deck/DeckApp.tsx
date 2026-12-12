@@ -41,7 +41,7 @@ import { UpdateDialog } from "./UpdateDialog";
 import { StorageDialog, type StorageReason } from "./StorageDialog";
 import { RouteCheckDialog, type RouteAsk } from "./RouteCheckDialog";
 import { NavLoadDialog, type NavAsk } from "./NavLoadDialog";
-import { storedChars, ESE_GEN } from "../state/navMerge";
+import { storedChars, ESE_GEN, metaFor, sctLengths, eseLengths } from "../state/navMerge";
 import { buildRouteCheckCtx, checkPoolEntry, routeError } from "../core/routeCheck";
 import { checkForUpdate, installUpdate, skipVersion, type UpdateInfo } from "../net/updater";
 import type { ExportSettings } from "../core/exportSettings";
@@ -68,10 +68,11 @@ const SCT_KEYS = [KEYS.waypoints, KEYS.airports, KEYS.runways];
 const ESE_KEYS = [KEYS.positions, KEYS.stars, KEYS.copx, KEYS.firBounds, KEYS.gates];
 const NAV_KEYS = new Set([...SCT_KEYS, ...ESE_KEYS, KEYS.navMeta]);
 // What sb:meta says of each kind: when it was loaded, from which files, where
-// each file's entries start in the lists (navMerge Part) and, for ESE data,
-// the mark that it is of today's shape (ESE_GEN).
-const SCT_META = ["sctAt", "sctFiles", "sctParts"];
-const ESE_META = ["eseAt", "eseFiles", "eseParts", "eseGen"];
+// each file's entries start in the lists (navMerge Part), the lengths of the
+// lists that was written for (navMerge metaFor) and, for ESE data, the mark
+// that it is of today's shape (ESE_GEN).
+const SCT_META = ["sctAt", "sctFiles", "sctParts", "sctEnd"];
+const ESE_META = ["eseAt", "eseFiles", "eseParts", "eseEnd", "eseGen"];
 
 /** Navdata is stored whole or not at all. The values that shrink are written
  *  before the ones that grow, so the store never holds more on the way than it
@@ -111,8 +112,9 @@ export default function DeckApp() {
   // Keys whose write was refused. A navdata key leaves it when it is stored
   // or cleared (sb:meta once no list is pending); any other key stays until a
   // FREE SPACE has stored everything; LATER does not empty it. FREE SPACE
-  // retries the ones it has a source for — the pool, the navdata — and
-  // metaToStore reads it to know which kind of navdata is in memory only.
+  // retries the ones it has a source for — the pool, the navdata, the MAPS
+  // choice of PREVIEW — and metaToStore reads it to know which kind of
+  // navdata is in memory only.
   const refusedKeys = useRef<Set<string>>(new Set());
   // LATER buys a minute: the 2 s autosave would otherwise reopen the dialog
   // on the very next keystroke.
@@ -247,7 +249,27 @@ export default function DeckApp() {
     g(KEYS.copx, setCopx);
     g(KEYS.firBounds, setFirBounds);
     g(KEYS.gates, setGates);
-    g(KEYS.navMeta, setNavMeta);
+    // (file names and starts written for other lists than the ones stored —
+    // a load made by 7.14.0 since, an import stored in part — are not theirs)
+    g(KEYS.navMeta, (m) =>
+      setNavMeta(
+        metaFor(
+          m,
+          {
+            waypoints: storage.get(KEYS.waypoints),
+            airports: storage.get(KEYS.airports),
+            runways: storage.get(KEYS.runways),
+          },
+          {
+            positions: storage.get(KEYS.positions),
+            stars: storage.get(KEYS.stars),
+            copx: storage.get(KEYS.copx),
+            gates: storage.get(KEYS.gates),
+            firBounds: storage.get(KEYS.firBounds),
+          },
+        ),
+      ),
+    );
     g(KEYS.pool, setPool);
     g(KEYS.navAirac, setNavAirac);
     g(KEYS.poolAirac, setPoolAirac);
@@ -374,15 +396,18 @@ export default function DeckApp() {
     // What sb:meta says of a kind's lists as they stood — where each file's
     // entries start, the mark of today's ESE shape — must not stand over a
     // list of the bundle, should that last write be refused: it is taken off
-    // the stored sb:meta as soon as one list of the kind is in (a write that
-    // only makes the value shorter). A kind none of whose lists went in keeps
-    // all of it: its data on disk is the one from before, whole.
+    // the stored sb:meta as soon as one list of the kind is in and is another
+    // than the one that was stored (a write that only makes the value
+    // shorter). A kind whose stored lists are all still the ones from before
+    // keeps all of it.
     const vouching = (k: string) =>
       SCT_KEYS.includes(k) ? ["sctParts"] : ESE_KEYS.includes(k) ? ["eseParts", "eseGen"] : [];
     const put = (k: string, v: any, set: (x: any) => void) => {
       set(v);
+      const same = storage.raw(k) === JSON.stringify(v);
       if (!storage.set(k, v)) return;
       refusedKeys.current.delete(k);
+      if (same) return;
       const stood = storage.get(KEYS.navMeta);
       const fields = vouching(k);
       if (stood && typeof stood === "object" && fields.some((f) => f in stood)) {
@@ -399,7 +424,19 @@ export default function DeckApp() {
     put(KEYS.copx, b.copx || [], setCopx);
     put(KEYS.firBounds, b.firBounds || {}, setFirBounds);
     put(KEYS.gates, b.gates || [], setGates);
-    const meta = b.navMeta || { sctAt: Date.now(), eseAt: Date.now() };
+    // (what the bundle's sb:meta says of files goes with lists of the lengths
+    // it keeps: a bundle put together otherwise is earlier data)
+    const meta = metaFor(
+      b.navMeta || { sctAt: Date.now(), eseAt: Date.now() },
+      { waypoints: b.waypoints, airports: b.airports, runways: b.runways },
+      {
+        positions: b.positions,
+        stars: b.stars,
+        copx: b.copx,
+        gates: b.gates,
+        firBounds: b.firBounds,
+      },
+    );
     // In memory the bundle's own. On disk a kind with a list that was refused
     // keeps what sb:meta says of it there (metaToStore), as after a refused
     // load: the names and time of the data from before and — no list of the
@@ -952,6 +989,7 @@ export default function DeckApp() {
                 m.sctAt = Date.now();
                 m.sctFiles = n.sct.files || [];
                 m.sctParts = n.sct.parts || [];
+                m.sctEnd = sctLengths(d);
               }
               if (n.ese) {
                 const d = n.ese.data;
@@ -970,6 +1008,7 @@ export default function DeckApp() {
                 m.eseAt = Date.now();
                 m.eseFiles = n.ese.files || [];
                 m.eseParts = n.ese.parts || [];
+                m.eseEnd = eseLengths(d);
                 // all of the ESE data is of today's shape: a REPLACE parsed it
                 // now, and a MERGE is only offered into data that is (oldEse)
                 m.eseGen = ESE_GEN;
@@ -1002,6 +1041,7 @@ export default function DeckApp() {
               for (const k of SCT_KEYS) refusedKeys.current.delete(k);
               const m = { ...navMeta, sctAt: null, sctFiles: [] };
               delete m.sctParts;
+              delete m.sctEnd;
               setNavMeta(m);
               if (storage.set(KEYS.navMeta, metaToStore(m, SCT_KEYS))) metaStored();
             }}
@@ -1019,6 +1059,7 @@ export default function DeckApp() {
               for (const k of ESE_KEYS) refusedKeys.current.delete(k);
               const m = { ...navMeta, eseAt: null, eseFiles: [] };
               delete m.eseParts;
+              delete m.eseEnd;
               delete m.eseGen;
               setNavMeta(m);
               if (storage.set(KEYS.navMeta, metaToStore(m, ESE_KEYS))) metaStored();
@@ -1229,8 +1270,6 @@ export default function DeckApp() {
               [KEYS.firBounds]: () => firBounds,
               [KEYS.gates]: () => gates,
               [KEYS.navMeta]: () => navMeta,
-              // (the PREVIEW tray's MAPS choice, which only the tray holds)
-              [KEYS.previewMaps]: () => mapsChoice.now || {},
             };
             const failed: string[] = [];
             if (!slots.writeSlot(slotNameRef.current, scenarioRef.current))
@@ -1263,7 +1302,13 @@ export default function DeckApp() {
             let navTried = false;
             for (const k of refused) {
               if (!NAV_KEYS.has(k)) {
-                if (live[k] && !storage.set(k, live[k]())) failed.push(k.replace(/^sb:/, ""));
+                if (k === KEYS.previewMaps) {
+                  // (the tray keeps no key when no unit differs from its default)
+                  const choice = mapsChoice.now;
+                  if (choice && !Object.keys(choice).length) storage.del(k);
+                  else if (choice && !storage.set(k, choice)) failed.push("previewmaps");
+                } else if (live[k] && !storage.set(k, live[k]()))
+                  failed.push(k.replace(/^sb:/, ""));
               } else if (!navTried) {
                 navTried = true;
                 retryNav();

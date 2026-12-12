@@ -616,17 +616,25 @@ export function oldEse(
 // validity number (ROXOG1H is ROXOG2H a cycle later).
 //
 // With the files that were loaded, each once and unchanged, under any names,
-// the order is the loaded one and a REPLACE by all of them is the loaded data
-// again. Data stored before 7.15.0 is one stretch, all of it. Where the
+// the order is the loaded one, and a REPLACE by all of them gives the lists a
+// file is known by — fixes, airports, runways; positions, STARs — as they are
+// loaded. Data stored before 7.15.0 is one stretch, all of it. Where the
 // starts are not known for a list of several files (a bundle from elsewhere),
-// rules 1 and 3 are all there is. A file that brought no entry (everything in
-// it was loaded) has no stretch to be known by: it is new, and changes
-// nothing wherever it goes while the files before it are there.
+// rules 1 and 3 are all there is.
+//
+// A file that brought no entry of those lists has no stretch to be known by.
+// It is new and follows the others — an .ese of sectors, COPX or gates only
+// does, and its lines with it: what the lists hold is the same, their order
+// is not — unless it holds what ANOTHER open entry brought: then it stands
+// for that one, and of two files that hold a stretch to the letter the one
+// whose own names were all there by then does, or else the one picked first.
 //
 // A file MERGED while it stands for an entry is named beside that entry
-// (fileList), not at the end: its package keeps its place in the order. In
-// the refresh after such a merge the package comes first again, so what its
-// newer copy added then wins over the packages loaded in between.
+// (fileList), not at the end, and what it brought — then, and when it is
+// merged again under that name — is kept as that entry's (partList): its
+// package keeps its place in the order and stays one entry. In the refresh
+// after such a merge the package comes first again, so what its newer copy
+// added then wins over the packages loaded in between.
 
 /** Where the entries of one load start in the loaded lists: the file's name,
  *  then one start per list — sector data: waypoints, airports, runways; ESE
@@ -767,9 +775,9 @@ function takeOrder(readings: Reading[], kept: unknown, keptParts: unknown, names
     }
     // The best fit overall: the most of the names, then of the entries, then
     // of the files' own names. Of equal fits, the one that leaves the earlier
-    // entry open stays — a file holds every entry of its own stretch and can
-    // hold every entry of an earlier one, never of a later one — then the
-    // file picked first.
+    // entry open stays — a file as it was loaded holds every entry of its own
+    // stretch and can hold every entry of an earlier one, never of a later
+    // one — then the file picked first.
     const better = (a: Fit, b: Fit) => {
       for (let n = 0; n < 3; n++) if (Math.abs(a[n] - b[n]) > 1e-9) return a[n] > b[n];
       return false;
@@ -905,7 +913,15 @@ export function fileList(
 
 /** The parts after a load. `from` are the starts of the files taken, in the
  *  order taken (combineSct, combineEse); `lengths` those of the loaded lists
- *  BEFORE the load, which the parts kept so far are checked against. */
+ *  BEFORE the load, which the parts kept so far are checked against.
+ *
+ *  For rule 2 a package stays ONE entry, whatever its copies were called: a
+ *  few entries one cycle added, on their own, are a stretch any package's
+ *  next file could hold. So what a merged file brought is kept under the
+ *  entry it stood for (`stands`, as for fileList); and under a name the list
+ *  has but that has no stretch of its own — a name written beside an entry
+ *  by an earlier merge — under the entry it was written beside: the nearest
+ *  one before it that has. */
 export function partList(
   prev: unknown,
   kept: unknown,
@@ -913,9 +929,58 @@ export function partList(
   add: string[],
   from: number[][],
   keep: boolean,
+  stands: number[] = [],
 ): Part[] {
-  const mine = add.map((n, j): Part => [n, ...from[j]]);
-  return keep ? [...partsOf(prev, loadedList(kept), lengths), ...mine] : mine;
+  if (!keep) return add.map((n, j): Part => [n, ...from[j]]);
+  const listed = loadedList(kept);
+  const was = partsOf(prev, listed, lengths);
+  const own = new Set(was.map((p) => p[0]));
+  const home = (n: string) => {
+    let e = listed.indexOf(n);
+    while (e > 0 && !own.has(listed[e])) e--;
+    return e >= 0 && own.has(listed[e]) ? listed[e] : n;
+  };
+  return [...was, ...add.map((n, j): Part => [listed[stands[j]] || home(n), ...from[j]])];
+}
+
+// ---------- what sb:meta says, and of which lists ----------
+/** The lengths of the lists of a kind, as sb:meta keeps them (sctEnd / eseEnd)
+ *  with the names and starts written for those lists. */
+const size = (l: unknown) => (Array.isArray(l) ? l.length : 0);
+export const sctLengths = (d: Partial<SctData> | null | undefined): number[] => [
+  size(d?.waypoints),
+  size(d?.airports),
+  size(d?.runways),
+];
+export const eseLengths = (d: Partial<EseData> | null | undefined): number[] => [
+  size(d?.positions),
+  size(d?.stars),
+  size(d?.copx),
+  size(d?.gates),
+  Object.keys(d?.firBounds || {}).length,
+];
+
+/** sb:meta as it can be gone by for these lists. The file names and starts of
+ *  a kind were written with lists of the lengths kept beside them; lists of
+ *  other lengths are not the ones they speak of — 7.14.0 loads a file and
+ *  leaves those fields as they are, an import can be stored in part — and the
+ *  kind is then earlier data: no names, no starts. (No lengths kept: nothing
+ *  to check, as before they were.) */
+export function metaFor(
+  meta: unknown,
+  sct: Partial<SctData> | null | undefined,
+  ese: Partial<EseData> | null | undefined,
+): any {
+  if (!meta || typeof meta !== "object" || Array.isArray(meta)) return meta;
+  const m: any = { ...meta };
+  const other = (end: unknown, now: number[]) =>
+    end !== undefined &&
+    !(Array.isArray(end) && end.length === now.length && end.every((n, i) => n === now[i]));
+  if (other(m.sctEnd, sctLengths(sct)))
+    for (const f of ["sctFiles", "sctParts", "sctEnd"]) delete m[f];
+  if (other(m.eseEnd, eseLengths(ese)))
+    for (const f of ["eseFiles", "eseParts", "eseEnd"]) delete m[f];
+  return m;
 }
 
 // ---------- what a REPLACE would change of what is loaded ----------
