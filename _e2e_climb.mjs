@@ -108,7 +108,13 @@ check(dLat > 12 && dLat < 15, `…which is the reported defect: FL290 only ${dLa
 await page.keyboard.press("Escape");
 await page.waitForTimeout(2600); // let the slot autosave land before the reload
 const OLD_COPX = COPX.map(({ depApt, nextFix, climbLevel, descendLevel, ...c }) => c);
-await page.evaluate((v) => localStorage.setItem("sb:copx", v), JSON.stringify(OLD_COPX));
+// (through the app's storage: since 7.16.0 the navdata is kept in IndexedDB, and
+// a sb:copx written into localStorage alone would stand for the whole ESE data)
+await page.evaluate(async (v) => {
+  const s = await import("/src/state/storage.ts");
+  s.storage.set("sb:copx", v);
+  await s.storageSettled();
+}, OLD_COPX);
 await page.reload({ waitUntil: "networkidle" });
 await page.waitForTimeout(700);
 ed = await openEditor();

@@ -14,6 +14,9 @@ import {
   usePersist,
   storageUsage,
   isQuotaError,
+  navKeptApart,
+  navUnread,
+  storageSettled,
   type StorageUsage,
 } from "../state/storage";
 import { defaultScenario } from "../core/model";
@@ -68,6 +71,7 @@ export type TrayId = "setup" | "pool" | "build" | "preview" | null;
 const SCT_KEYS = [KEYS.waypoints, KEYS.airports, KEYS.runways];
 const ESE_KEYS = [KEYS.positions, KEYS.stars, KEYS.copx, KEYS.firBounds, KEYS.gates];
 const NAV_KEYS = new Set([...SCT_KEYS, ...ESE_KEYS, KEYS.navMeta]);
+const NAV_KEYS_LIST = [...NAV_KEYS];
 // What sb:meta says of each kind: when it was loaded, from which files, where
 // each file's entries start in the lists (navMerge Part), the lengths of the
 // lists that was written for (navMerge metaFor) and, for ESE data, the mark
@@ -121,10 +125,26 @@ export default function DeckApp() {
   // on the very next keystroke.
   const storageLaterAt = useRef(0);
   const slotNameAtFailure = useRef("");
+  // The navdata store (IndexedDB) refused the navdata, or this start could not
+  // read it: its own dialog — localStorage's quota and FREE SPACE have nothing
+  // to do with it.
+  const [navStoreAlert, setNavStoreAlert] = useState<{
+    reason: "navdata" | "unread";
+    detail: string;
+    result: string;
+  } | null>(null);
   useEffect(
     () =>
-      storage.onFailure((key, err) => {
+      storage.onFailure((key, err, navStore) => {
         refusedKeys.current.add(key);
+        if (navStore) {
+          const e = err as any;
+          const detail = [e?.name, e?.message].filter(Boolean).join(": ") || String(err);
+          setNavStoreAlert((a) =>
+            a?.reason === "navdata" ? a : { reason: "navdata", detail, result: "" },
+          );
+          return;
+        }
         if (storageAlertRef.current) return;
         if (Date.now() - storageLaterAt.current < 60_000) return;
         storageAlertRef.current = true;
@@ -284,6 +304,7 @@ export default function DeckApp() {
       setRampConfig(rc);
     }
     setLoaded(true);
+    if (navUnread()) setNavStoreAlert({ reason: "unread", detail: "", result: "" });
   }, []);
 
   // ---------- launch-time update check ----------
@@ -924,6 +945,48 @@ export default function DeckApp() {
     ? `${scnName}`
     : `${(scenario.name || "scenario").replace(/[^a-z0-9]+/gi, "_")}.txt`;
 
+  // ---------- writing again what storage refused ----------
+  /** What is live in memory for each key FREE SPACE or TRY AGAIN can write again. */
+  const liveValues = (): Record<string, () => any> => ({
+    [KEYS.pool]: () => poolRef.current,
+    [KEYS.waypoints]: () => waypoints,
+    [KEYS.airports]: () => airports,
+    [KEYS.positions]: () => positions,
+    [KEYS.runways]: () => runways,
+    [KEYS.stars]: () => stars,
+    [KEYS.copx]: () => copx,
+    [KEYS.firBounds]: () => firBounds,
+    [KEYS.gates]: () => gates,
+    [KEYS.navMeta]: () => navMeta,
+    [KEYS.perf]: () => perf,
+  });
+  /** Navdata goes in again as it was loaded: the lists of a kind whole or not
+   *  at all, with the sb:meta that names their files. Each kind on its own, so
+   *  that one that still does not fit does not keep the other out — sb:meta
+   *  then keeps the names that are on disk for it (metaToStore). What could
+   *  not be stored is added to `failed`. (Navdata kept apart is written behind:
+   *  its refusal comes later, through storage.onFailure.) */
+  const retryNav = (failed: string[]) => {
+    const live = liveValues();
+    let stored = false;
+    for (const [keys, what] of [
+      [SCT_KEYS, "the sector data"],
+      [ESE_KEYS, "the ESE data"],
+    ] as const) {
+      const ks = keys.filter((k) => refusedKeys.current.has(k));
+      if (!ks.length) continue;
+      const set: [string, any][] = ks.map((k) => [k, live[k]()]);
+      if (storeTogether([...set, [KEYS.navMeta, metaToStore(navMeta, ks)]])) {
+        for (const k of ks) refusedKeys.current.delete(k);
+        stored = true;
+      } else failed.push(what);
+    }
+    const left = [...SCT_KEYS, ...ESE_KEYS].some((k) => refusedKeys.current.has(k));
+    // sb:meta on its own (a refused CLEAR or import), or done with the last kind
+    if (!left && !stored && !storage.set(KEYS.navMeta, navMeta)) failed.push("meta");
+    else if (!left) refusedKeys.current.delete(KEYS.navMeta);
+  };
+
   return (
     <div className="h-screen flex flex-col bg-bg text-tx1 font-sans overflow-hidden">
       {/* ===== titlebar ===== */}
@@ -1264,7 +1327,7 @@ export default function DeckApp() {
         toast={toast}
       />
 
-      {update && !storageAlert && (
+      {update && !storageAlert && !navStoreAlert && (
         <UpdateDialog
           info={update}
           onUpdate={(onProgress) => installUpdate(update, onProgress)}
@@ -1279,57 +1342,51 @@ export default function DeckApp() {
           onLater={() => setUpdate(null)}
         />
       )}
+      {navStoreAlert && !storageAlert && (
+        <StorageDialog
+          slot={slotNameRef.current}
+          usage={storageUsage()}
+          reason={navStoreAlert.reason}
+          result={navStoreAlert.result}
+          detail={navStoreAlert.detail}
+          onFreeSpace={() => {}}
+          onRetry={async () => {
+            if (navStoreAlert.reason === "unread") return window.location.reload();
+            const failed: string[] = [];
+            retryNav(failed);
+            // (the store writes behind: a refusal comes back while it settles)
+            await storageSettled();
+            const left = NAV_KEYS_LIST.some((k) => refusedKeys.current.has(k));
+            if (!failed.length && !left) {
+              setNavStoreAlert(null);
+              toast("Navdata stored", "ok");
+            } else
+              setNavStoreAlert((a) =>
+                a
+                  ? {
+                      ...a,
+                      result:
+                        "Refused again. Free disk space, or restart the app and load the files again.",
+                    }
+                  : a,
+              );
+          }}
+          onLater={() => setNavStoreAlert(null)}
+        />
+      )}
       {storageAlert && (
         <StorageDialog
           slot={storageAlert.slot}
           usage={storageAlert.usage}
           reason={storageAlert.reason}
           result={storageAlert.result}
-          onFreeSpace={() => {
+          onFreeSpace={async () => {
             const freed = slots.purgeSnapshots();
-            // Retry everything that was refused, from what is live in memory:
-            // the active slot, then any other key (pool, navdata, prefs).
-            const live: Record<string, () => any> = {
-              [KEYS.pool]: () => poolRef.current,
-              [KEYS.waypoints]: () => waypoints,
-              [KEYS.airports]: () => airports,
-              [KEYS.positions]: () => positions,
-              [KEYS.runways]: () => runways,
-              [KEYS.stars]: () => stars,
-              [KEYS.copx]: () => copx,
-              [KEYS.firBounds]: () => firBounds,
-              [KEYS.gates]: () => gates,
-              [KEYS.navMeta]: () => navMeta,
-              [KEYS.perf]: () => perf,
-            };
             const failed: string[] = [];
             if (!slots.writeSlot(slotNameRef.current, scenarioRef.current))
               failed.push(slotNameRef.current);
             const refused = [...refusedKeys.current];
-            // Navdata goes in as it was loaded: the lists of a kind whole or
-            // not at all, with the sb:meta that names their files. Each kind
-            // on its own, so that one that still does not fit does not keep
-            // the other out — sb:meta then keeps the names that are on disk
-            // for it (metaToStore).
-            const retryNav = () => {
-              let stored = false;
-              for (const [keys, what] of [
-                [SCT_KEYS, "the sector data"],
-                [ESE_KEYS, "the ESE data"],
-              ] as const) {
-                const ks = keys.filter((k) => refusedKeys.current.has(k));
-                if (!ks.length) continue;
-                const set: [string, any][] = ks.map((k) => [k, live[k]()]);
-                if (storeTogether([...set, [KEYS.navMeta, metaToStore(navMeta, ks)]])) {
-                  for (const k of ks) refusedKeys.current.delete(k);
-                  stored = true;
-                } else failed.push(what);
-              }
-              const left = [...SCT_KEYS, ...ESE_KEYS].some((k) => refusedKeys.current.has(k));
-              // sb:meta on its own (a refused CLEAR or import), or done with the last kind
-              if (!left && !stored && !storage.set(KEYS.navMeta, navMeta)) failed.push("meta");
-              else if (!left) refusedKeys.current.delete(KEYS.navMeta);
-            };
+            const live = liveValues();
             let navTried = false;
             for (const k of refused) {
               if (!NAV_KEYS.has(k)) {
@@ -1342,12 +1399,16 @@ export default function DeckApp() {
                   failed.push(k === KEYS.perf ? "the performance table" : k.replace(/^sb:/, ""));
               } else if (!navTried) {
                 navTried = true;
-                retryNav();
+                retryNav(failed);
               }
             }
             setSlotList(slots.listSlots());
+            // Navdata kept apart is written behind: a refusal of it comes while
+            // the store settles, and its own dialog says so.
+            await storageSettled();
             if (!failed.length) {
-              refusedKeys.current.clear();
+              for (const k of [...refusedKeys.current])
+                if (!(navKeptApart() && NAV_KEYS.has(k))) refusedKeys.current.delete(k);
               storageAlertRef.current = false;
               setStorageAlert(null);
               toast(

@@ -32,12 +32,14 @@ const KEYS_NAV = {
   perf: "sb:perf",
 };
 
-type FailureListener = (key: string, error: unknown) => void;
+/** A refused write: the key, the error, and whether it was the navdata store
+ *  (IndexedDB) that refused — not localStorage, whose quota and advice differ. */
+type FailureListener = (key: string, error: unknown, navStore?: boolean) => void;
 const failureListeners = new Set<FailureListener>();
-const failed = (k: string, e: unknown) => {
+const failed = (k: string, e: unknown, navStore = false) => {
   for (const cb of failureListeners) {
     try {
-      cb(k, e);
+      cb(k, e, navStore);
     } catch {}
   }
 };
@@ -119,15 +121,73 @@ export const storage = {
   },
 };
 
+/** Since the navdata first moved to IndexedDB (a localStorage key: a start that
+ *  cannot open the database knows there is navdata it could not read). */
+const NAV_DB_MARK = "sb:navdb";
+/** This start fell back to localStorage although navdata had moved to IndexedDB. */
+let unread = false;
+
+const SCT_LISTS = ["sb:wpts", "sb:apts", "sb:rwy"];
+const ESE_LISTS = ["sb:pos", "sb:stars", "sb:copx", "sb:firbounds", "sb:gates"];
+const KIND_META: [string[], string[]][] = [
+  [SCT_LISTS, ["sctAt", "sctFiles", "sctParts", "sctEnd"]],
+  [ESE_LISTS, ["eseAt", "eseFiles", "eseParts", "eseEnd", "eseGen"]],
+];
+const parsed = (raw: string | undefined) => {
+  try {
+    const v = raw ? JSON.parse(raw) : null;
+    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+  } catch {
+    return {};
+  }
+};
+/** What the navdata becomes when localStorage holds some at the start: kind by
+ *  kind. A kind whose lists localStorage holds is localStorage's, lists and
+ *  the sb:meta fields that speak of them; a kind it does not hold stays the
+ *  database's — a sector file loaded where the database was not read (or by
+ *  an earlier version) does not take the ESE data with it. */
+export function mergeNavKinds(stored: Map<string, string>, old: Map<string, string>) {
+  const next = new Map(stored);
+  const held = KIND_META.filter(([lists]) => lists.some((k) => old.has(k)));
+  for (const [lists] of held)
+    for (const k of lists) {
+      const v = old.get(k);
+      v === undefined ? next.delete(k) : next.set(k, v);
+    }
+  if (old.has(KEYS_NAV.navMeta) || held.length) {
+    const was = parsed(stored.get(KEYS_NAV.navMeta));
+    const now = parsed(old.get(KEYS_NAV.navMeta));
+    const kindFields = new Set(KIND_META.flatMap(([, f]) => f));
+    const meta: any = { ...was };
+    // (fields of no kind: localStorage's, the newer)
+    for (const f of Object.keys(now)) if (!kindFields.has(f)) meta[f] = now[f];
+    for (const [, fields] of held)
+      for (const f of fields) {
+        if (f in now) meta[f] = now[f];
+        else delete meta[f];
+      }
+    if (Object.keys(meta).length || stored.has(KEYS_NAV.navMeta) || old.has(KEYS_NAV.navMeta))
+      next.set(KEYS_NAV.navMeta, JSON.stringify(meta));
+  }
+  return next;
+}
+
 /** Open the navdata store before the deck reads anything: IndexedDB when the
  *  webview has it (navdata written to localStorage by an earlier version
- *  moves there), localStorage otherwise or when it does not answer in time.
- *  Never rejects. `driver` is for the tests. */
+ *  moves there, kind by kind), localStorage otherwise or when it does not
+ *  answer in time. Never rejects. `driver` is for the tests. */
 export async function initStorage(opts: { driver?: KvDriver; timeoutMs?: number } = {}) {
   if (nav) return;
-  if (!opts.driver && typeof indexedDB === "undefined") return;
+  const fellBack = () => {
+    try {
+      unread = localStorage.getItem(NAV_DB_MARK) !== null;
+    } catch {}
+  };
+  if (!opts.driver && typeof indexedDB === "undefined") return fellBack();
   try {
-    const store = createNavStore(opts.driver || idbDriver(), NAVDATA_KEYS, failed);
+    const store = createNavStore(opts.driver || idbDriver(), NAVDATA_KEYS, (k, e) =>
+      failed(k, e, true),
+    );
     let legacy: any = null;
     try {
       legacy = {
@@ -142,7 +202,7 @@ export async function initStorage(opts: { driver?: KvDriver; timeoutMs?: number 
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        store.init(legacy, () => !gaveUp),
+        store.init(legacy, () => !gaveUp, mergeNavKinds),
         new Promise((_, reject) => {
           timer = setTimeout(() => {
             gaveUp = true;
@@ -154,14 +214,23 @@ export async function initStorage(opts: { driver?: KvDriver; timeoutMs?: number 
       clearTimeout(timer);
     }
     nav = store;
+    unread = false;
+    try {
+      localStorage.setItem(NAV_DB_MARK, "1");
+    } catch {}
     // (asked, not required: the webview may then keep it under disk pressure)
     try {
       (navigator as any)?.storage?.persist?.().catch?.(() => {});
     } catch {}
   } catch (e) {
     console.warn("navdata stays in localStorage:", e);
+    fellBack();
   }
 }
+
+/** This start could not read the navdata kept in IndexedDB (it fell back to
+ *  localStorage after navdata had moved): the deck says so. */
+export const navUnread = () => unread;
 
 /** Is the navdata kept apart from localStorage's quota (IndexedDB)? */
 export const navKeptApart = () => nav !== null;
@@ -172,6 +241,7 @@ export const storageSettled = (): Promise<void> => (nav ? nav.idle() : Promise.r
 /** For the tests: back to navdata in localStorage. */
 export function resetStorageBackend() {
   nav = null;
+  unread = false;
 }
 
 /** Was this refusal the quota (storage FULL), as opposed to storage being unavailable? */
@@ -281,6 +351,8 @@ export const KEYS = {
   // (7.15.0). Not navdata: navdata.json does not carry it and a navdata load
   // or CLEAR leaves it alone.
   perf: "sb:perf",
+  // Set once the navdata has moved to IndexedDB (7.16.0; initStorage).
+  navDb: "sb:navdb",
 };
 
 // Persist a value to localStorage and (optionally) mirror to a side effect.

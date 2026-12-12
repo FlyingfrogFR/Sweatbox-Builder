@@ -87,37 +87,48 @@ export function createNavStore(
   };
 
   return {
-    /** Read what the database holds; navdata found in localStorage (written
-     *  by a version before this one, or since by one going back to it) is
-     *  the navdata: it replaces the database's and leaves localStorage once
-     *  stored. Rejects when the database cannot be read or written.
+    /** Read what the database holds. Navdata found in localStorage (written
+     *  by a version before this one, by one gone back to since, or in a start
+     *  where the database did not open) is newer: `merge` says what the
+     *  navdata becomes from the database's and localStorage's (by default
+     *  localStorage's, whole); that is stored, and localStorage's copy goes.
+     *  Rejects when the database cannot be read or written.
      *  `wanted` false (the caller gave up waiting): localStorage is left as it is. */
-    async init(legacy?: LegacyStore | null, wanted: () => boolean = () => true) {
-      const stored = await driver.loadAll();
-      const old = (legacy?.keys() || []).filter((k) => navKeys.has(k));
-      if (old.length) {
+    async init(
+      legacy?: LegacyStore | null,
+      wanted: () => boolean = () => true,
+      merge: (stored: Map<string, string>, old: Map<string, string>) => Map<string, string> = (
+        _,
+        old,
+      ) => old,
+    ) {
+      const loaded = await driver.loadAll();
+      const stored = new Map([...loaded].filter(([k]) => navKeys.has(k)));
+      const oldKeys = (legacy?.keys() || []).filter((k) => navKeys.has(k));
+      if (oldKeys.length) {
         if (!wanted()) throw new Error("given up");
-        const puts: [string, string][] = [];
-        for (const k of old) {
+        const old = new Map<string, string>();
+        for (const k of oldKeys) {
           const v = legacy!.getItem(k);
-          if (v !== null) puts.push([k, v]);
+          if (v !== null) old.set(k, v);
         }
-        const dels = [...stored.keys()].filter((k) => navKeys.has(k) && !old.includes(k));
+        const next = merge(stored, old);
+        const puts = [...next].filter(([k, v]) => navKeys.has(k) && stored.get(k) !== v);
+        const dels = [...stored.keys()].filter((k) => !next.has(k));
         await driver.commit(puts, dels);
         if (!wanted()) throw new Error("given up");
         stored.clear();
-        for (const [k, v] of puts) stored.set(k, v);
-        for (const k of old) {
+        for (const [k, v] of next) if (navKeys.has(k)) stored.set(k, v);
+        for (const k of oldKeys) {
           try {
             legacy!.removeItem(k);
           } catch {}
         }
       }
-      for (const [k, v] of stored)
-        if (navKeys.has(k)) {
-          cache.set(k, v);
-          disk.set(k, v);
-        }
+      for (const [k, v] of stored) {
+        cache.set(k, v);
+        disk.set(k, v);
+      }
     },
     get: (k: string): string | null => cache.get(k) ?? null,
     set: (k: string, raw: string) => write(k, raw),
@@ -140,14 +151,35 @@ export function idbDriver(name = "sweatbox-builder", store = "kv"): KvDriver {
       r.onupgradeneeded = () => {
         if (!r.result.objectStoreNames.contains(store)) r.result.createObjectStore(store);
       };
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-      r.onblocked = () => reject(new Error("IndexedDB is blocked"));
+      r.onsuccess = () => {
+        const db = r.result;
+        // A connection the webview closes (WebKit: "Connection to Indexed
+        // Database server lost") is opened again by the next read or write.
+        db.onclose = () => (opened = null);
+        db.onversionchange = () => {
+          db.close();
+          opened = null;
+        };
+        resolve(db);
+      };
+      r.onerror = () => {
+        opened = null;
+        reject(r.error);
+      };
+      r.onblocked = () => {
+        opened = null;
+        reject(new Error("IndexedDB is blocked"));
+      };
     }));
+  /** A refusal that says the connection is gone: the next attempt opens a new one. */
+  const lost = (e: any) => {
+    if (e?.name === "InvalidStateError" || e?.name === "UnknownError") opened = null;
+    throw e;
+  };
   return {
     async loadAll() {
       const db = await open();
-      return new Promise((resolve, reject) => {
+      return new Promise<Map<string, string>>((resolve, reject) => {
         const tx = db.transaction(store, "readonly");
         const os = tx.objectStore(store);
         const ks = os.getAllKeys();
@@ -161,11 +193,11 @@ export function idbDriver(name = "sweatbox-builder", store = "kv"): KvDriver {
           resolve(out);
         };
         tx.onerror = tx.onabort = () => reject(tx.error || new Error("IndexedDB read failed"));
-      });
+      }).catch(lost);
     },
     async commit(puts, dels) {
       const db = await open();
-      return new Promise((resolve, reject) => {
+      return new Promise<void>((resolve, reject) => {
         // (strict: on disk before it says so — a navdata write is rare and large)
         const tx = db.transaction(store, "readwrite", { durability: "strict" });
         tx.oncomplete = () => resolve();
@@ -181,7 +213,7 @@ export function idbDriver(name = "sweatbox-builder", store = "kv"): KvDriver {
           } catch {}
           reject(e);
         }
-      });
+      }).catch(lost);
     },
   };
 }

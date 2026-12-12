@@ -10,12 +10,17 @@
 // every other wholesale clear on the deck (TONES rule 5); LATER is neutral and
 // Escape is LATER. A store that refuses everything (disabled, private profile)
 // is a different problem with different advice, so it gets its own wording.
+// So does the navdata store (IndexedDB, since 7.16.0): its refusals have
+// nothing to do with localStorage's quota — FREE SPACE cannot help them — and
+// a start that could not read it shows no navdata although it is stored.
 import { useEffect, useRef } from "react";
 import { HoldKey } from "./ui";
 import type { StorageUsage } from "../state/storage";
 
-/** "full" = the quota was hit; "unavailable" = the webview refuses to store at all. */
-export type StorageReason = "full" | "unavailable";
+/** "full" = the quota was hit; "unavailable" = the webview refuses to store at all;
+ *  "navdata" = the navdata store (IndexedDB) refused the navdata; "unread" = this
+ *  start could not read the navdata stored there. */
+export type StorageReason = "full" | "unavailable" | "navdata" | "unread";
 
 const kb = (n: number) => (n ? `${Math.max(1, Math.round(n / 1024))} KB` : "0 KB");
 
@@ -24,17 +29,24 @@ export function StorageDialog({
   usage,
   reason,
   result,
+  detail,
   onFreeSpace,
+  onRetry,
   onLater,
 }: {
   slot: string;
   usage: StorageUsage;
   reason: StorageReason;
   result: string;
+  /** the refusal's own name (navdata), for whoever has to look into it */
+  detail?: string;
   onFreeSpace: () => void;
+  /** navdata: store it again; unread: reload the app */
+  onRetry?: () => void;
   onLater: () => void;
 }) {
   const full = reason === "full";
+  const navStore = reason === "navdata" || reason === "unread";
   const laterRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -94,14 +106,41 @@ export function StorageDialog({
             id="dk-storage-title"
             className="text-[11px] font-extrabold tracking-[0.12em] text-tx6"
           >
-            {full ? "STORAGE FULL" : "STORAGE UNAVAILABLE"}
+            {reason === "navdata"
+              ? "NAVDATA NOT STORED"
+              : reason === "unread"
+                ? "NAVDATA NOT READ"
+                : full
+                  ? "STORAGE FULL"
+                  : "STORAGE UNAVAILABLE"}
           </span>
           <span className="text-[10.5px] text-tx7 truncate">
-            changes to <b className="text-tx4">{slot}</b> are not being saved
+            {reason === "navdata" ? (
+              "in use until the app closes"
+            ) : reason === "unread" ? (
+              "scenarios are not affected"
+            ) : (
+              <>
+                changes to <b className="text-tx4">{slot}</b> are not being saved
+              </>
+            )}
           </span>
         </div>
         <div className="px-4 py-3.5 flex flex-col gap-3 text-[12px] text-tx3 leading-snug">
-          {full ? (
+          {reason === "navdata" ? (
+            <p>
+              The app's database refused the navdata just loaded — the disk may be nearly full, or
+              the webview lost its database. It stays in use until the app closes; after a restart
+              the navdata is the one stored before. Scenarios are saved as usual. Free disk space,
+              then TRY AGAIN; if it is refused again, restart the app and load the files again.
+            </p>
+          ) : reason === "unread" ? (
+            <p>
+              The navdata kept in the app's database could not be read this time, so NAVDATA shows
+              none. It is still stored. RELOAD the app before you load navdata: a kind loaded now
+              would replace that kind of the stored navdata at the next start.
+            </p>
+          ) : full ? (
             <p>
               The app keeps everything in the browser-style storage of this machine, which is at its
               limit. Until space is freed nothing you change is kept: edits reopen as they were last
@@ -147,6 +186,7 @@ export function StorageDialog({
               {result}
             </p>
           )}
+          {navStore && detail && <p className="text-tx7 text-[11px] font-mono">{detail}</p>}
         </div>
         <div className="flex-none flex items-center gap-2.5 px-4 py-2.5 border-t border-bd1 bg-inset">
           <span className="flex-1" />
@@ -158,6 +198,19 @@ export function StorageDialog({
           >
             LATER
           </button>
+          {navStore && onRetry && (
+            <button
+              className="dk-key dk-sm dk-tone-cy"
+              onClick={onRetry}
+              title={
+                reason === "navdata"
+                  ? "Store the navdata in memory again"
+                  : "Reload the app: the navdata is read again"
+              }
+            >
+              {reason === "navdata" ? "TRY AGAIN" : "RELOAD"}
+            </button>
+          )}
           {full && usage.snapshots > 0 && (
             <HoldKey
               size="md"
