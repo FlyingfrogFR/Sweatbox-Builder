@@ -8,6 +8,68 @@ The app checks this repository for new versions on launch and shows you the
 notes for the release it is offering, so what you read here is what you read
 in the update prompt.
 
+## 7.15.0 — 2026-12-12
+
+- **NAVDATA: several sector files at once.** The sector file and ESE cards
+  in SETUP → NAVDATA take several files: pick them together, or drop a
+  whole package on either card (`.sct` and `.ese` sort themselves out).
+  Each card names the files it holds.
+- **MERGE or REPLACE.** With data of its kind loaded, a new file no longer
+  replaces it without a word. **MERGE** adds what is new, **REPLACE** drops
+  the loaded data first (what loading always did), **CANCEL** changes
+  nothing. The question shows both outcomes list by list before anything
+  is stored, and names the loaded files REPLACE would drop.
+  - MERGE never moves or removes what is loaded: a name already loaded keeps
+    its place, so scenarios build the same. Sector files reuse
+    procedure-point names (20LOC, CF27…); the question counts the clashes.
+    The package loaded first wins, so load first the one whose procedures
+    matter most. A FIR both ESE files outline is joined.
+  - To refresh merged packages, pick every file you want loaded and
+    REPLACE. Files the card names are taken in its order, so the package
+    that came first keeps what it won; a file back under another name (a
+    new cycle number), or loaded before this version, is recognised by what
+    it holds and takes its package's place. The question counts the loaded
+    names, runways and positions REPLACE would change.
+  - ESE data stored before 7.12.0 cannot be merged into: the question
+    offers REPLACE. A load that does not fit the app's storage is not kept
+    in part; FREE SPACE in the STORAGE FULL dialog then stores the sector
+    data, and the ESE data, each whole or not at all. IMPORT NAVDATA still
+    replaces the sector and ESE data without asking; it leaves the
+    performance file alone, and navdata.json does not carry it.
+- **Aircraft fly at their own speed.** Load EuroScope's
+  `AircraftPerformance.txt` once in SETUP → NAVDATA, on the **Aircraft
+  performance** card. EXPORT then writes the performance of every type the
+  scenario flies at the top of the file, so the session no longer depends
+  on the table of the EuroScope it runs on, and each flight plan files its
+  type's cruise TAS from the table instead of 420 kt for everyone. PREVIEW
+  flies those speeds from FL250 up.
+- **SPEEDS IN THE FILE**, on the filename plate. **IAS VARIATION** sets
+  EuroScope's random speed offset for every aircraft (0 for a scripted
+  scenario). **EQUIPMENT** writes every type in ICAO form
+  (`B738/M-SDE3FGHIJ1RWY/LB1`), so EuroScope and CoFrance show the traffic
+  as RVSM and 8.33 kHz capable; CHECKS takes that form. The plate says
+  which types the loaded file lacks and which still file 420 kt. The wake
+  table knows 48 more heavies (A339, A400, C135…), so COPY FPL in FPLN
+  POOL now writes them H, with no "M assumed" note.
+- **Filed TAS** in the aircraft drawer: the TAS one flight plan files when
+  it must differ from its type's. PREVIEW flies it from FL250 up;
+  EuroScope's simulator flies its performance table.
+- Nothing changes in a scenario until you load a performance file or touch
+  those settings.
+- **PREVIEW: FULL** (or F) gives the replay the whole window; Escape or FULL
+  again brings the deck back.
+- **PREVIEW: SEP** measures between two aircraft: switch it on (or press M)
+  and click two, or Shift+click them at any time. A line joins the pair
+  with the distance, the level difference and the closest they will get,
+  or the loss of separation and its worst moment. Up to six pairs, listed
+  under **MEASURE**, where a click jumps to the moment that matters and ×
+  stops measuring. Like the rest of PREVIEW it reads the replay as flown,
+  with nobody intervening.
+- **PREVIEW: MAPS.** A **MAPS** key in the corner of the scope lists the
+  unit's maps: switch off those the replay does not need, or on those that
+  start hidden; **ALL**, **NONE** and **DEFAULT** do it in one go. The
+  choice is kept for each unit.
+
 ## 7.14.0 — 2026-12-11
 
 - **PREVIEW: watch the scenario fly before you ship it.** A new **PREVIEW**
