@@ -57,6 +57,7 @@ import { SetupTray } from "./trays/SetupTray";
 import { FplnPoolTray } from "./trays/FplnPoolTray";
 import { BuildTray } from "./trays/BuildTray";
 import { PreviewTray } from "./trays/PreviewTray";
+import { mapsChoice } from "../sim/cofrance";
 
 // Registers S1/S2 into the plugin registry (side-effect import kept for the
 // GROUND tray, which renders the registered S1 panel).
@@ -66,6 +67,11 @@ export type TrayId = "setup" | "pool" | "build" | "preview" | null;
 const SCT_KEYS = [KEYS.waypoints, KEYS.airports, KEYS.runways];
 const ESE_KEYS = [KEYS.positions, KEYS.stars, KEYS.copx, KEYS.firBounds, KEYS.gates];
 const NAV_KEYS = new Set([...SCT_KEYS, ...ESE_KEYS, KEYS.navMeta]);
+// What sb:meta says of each kind: when it was loaded, from which files, where
+// each file's entries start in the lists (navMerge Part) and, for ESE data,
+// the mark that it is of today's shape (ESE_GEN).
+const SCT_META = ["sctAt", "sctFiles", "sctParts"];
+const ESE_META = ["eseAt", "eseFiles", "eseParts", "eseGen"];
 
 /** Navdata is stored whole or not at all. The values that shrink are written
  *  before the ones that grow, so the store never holds more on the way than it
@@ -156,8 +162,8 @@ export default function DeckApp() {
     const unsaved = (keys: string[]) =>
       keys.some((k) => refusedKeys.current.has(k) && !writing.includes(k));
     const fromDisk = [
-      ...(unsaved(SCT_KEYS) ? ["sctAt", "sctFiles"] : []),
-      ...(unsaved(ESE_KEYS) ? ["eseAt", "eseFiles", "eseGen"] : []),
+      ...(unsaved(SCT_KEYS) ? SCT_META : []),
+      ...(unsaved(ESE_KEYS) ? ESE_META : []),
     ];
     if (!fromDisk.length) return m;
     const d = storage.get(KEYS.navMeta);
@@ -364,18 +370,27 @@ export default function DeckApp() {
   }, [loaded]);
 
   function applyNavBundle(b: any) {
+    // The lists go in one by one, and the bundle's own sb:meta after them.
+    // What sb:meta says of a kind's lists as they stood — where each file's
+    // entries start, the mark of today's ESE shape — must not stand over a
+    // list of the bundle, should that last write be refused: it is taken off
+    // the stored sb:meta as soon as one list of the kind is in (a write that
+    // only makes the value shorter). A kind none of whose lists went in keeps
+    // all of it: its data on disk is the one from before, whole.
+    const vouching = (k: string) =>
+      SCT_KEYS.includes(k) ? ["sctParts"] : ESE_KEYS.includes(k) ? ["eseParts", "eseGen"] : [];
     const put = (k: string, v: any, set: (x: any) => void) => {
       set(v);
-      if (storage.set(k, v)) refusedKeys.current.delete(k);
+      if (!storage.set(k, v)) return;
+      refusedKeys.current.delete(k);
+      const stood = storage.get(KEYS.navMeta);
+      const fields = vouching(k);
+      if (stood && typeof stood === "object" && fields.some((f) => f in stood)) {
+        const rest = { ...stood };
+        for (const f of fields) delete rest[f];
+        storage.set(KEYS.navMeta, rest);
+      }
     };
-    // The lists below go in one by one. Until the bundle's own sb:meta is
-    // stored after them, the mark of the ESE data they replace must not stand
-    // over them (this write only makes the value shorter: it cannot be refused).
-    const stood = storage.get(KEYS.navMeta);
-    if (stood && typeof stood === "object" && "eseGen" in stood) {
-      const { eseGen: _mark, ...rest } = stood;
-      storage.set(KEYS.navMeta, rest);
-    }
     put(KEYS.waypoints, b.waypoints || [], setWaypoints);
     put(KEYS.airports, b.airports || [], setAirports);
     put(KEYS.positions, b.positions || [], setPositions);
@@ -386,14 +401,14 @@ export default function DeckApp() {
     put(KEYS.gates, b.gates || [], setGates);
     const meta = b.navMeta || { sctAt: Date.now(), eseAt: Date.now() };
     // In memory the bundle's own. On disk a kind with a list that was refused
-    // keeps the names and time that are there, as after a refused load — and
-    // no mark: the lists above went in one by one, so its ESE lists are then
-    // of two loads and nothing vouches for their shape (oldEse goes by what
-    // it sees). FREE SPACE stores the missing lists with the bundle's sb:meta.
+    // keeps what sb:meta says of it there (metaToStore), as after a refused
+    // load: the names and time of the data from before and — no list of the
+    // bundle's among them — its starts and mark; with some of the bundle's
+    // lists in, those two are gone (above) and nothing vouches for the mix
+    // (oldEse goes by what it sees). FREE SPACE stores the missing lists with
+    // the bundle's sb:meta.
     setNavMeta(meta);
-    const onDisk = metaToStore(meta, []);
-    if (ESE_KEYS.some((k) => refusedKeys.current.has(k))) delete onDisk.eseGen; // (a copy then)
-    if (storage.set(KEYS.navMeta, onDisk)) metaStored();
+    if (storage.set(KEYS.navMeta, metaToStore(meta, []))) metaStored();
     if (b.airac) setNavAirac(b.airac);
   }
   function applyPoolBundle(b: any) {
@@ -936,6 +951,7 @@ export default function DeckApp() {
                 );
                 m.sctAt = Date.now();
                 m.sctFiles = n.sct.files || [];
+                m.sctParts = n.sct.parts || [];
               }
               if (n.ese) {
                 const d = n.ese.data;
@@ -953,6 +969,7 @@ export default function DeckApp() {
                 );
                 m.eseAt = Date.now();
                 m.eseFiles = n.ese.files || [];
+                m.eseParts = n.ese.parts || [];
                 // all of the ESE data is of today's shape: a REPLACE parsed it
                 // now, and a MERGE is only offered into data that is (oldEse)
                 m.eseGen = ESE_GEN;
@@ -984,6 +1001,7 @@ export default function DeckApp() {
               storage.del(KEYS.runways);
               for (const k of SCT_KEYS) refusedKeys.current.delete(k);
               const m = { ...navMeta, sctAt: null, sctFiles: [] };
+              delete m.sctParts;
               setNavMeta(m);
               if (storage.set(KEYS.navMeta, metaToStore(m, SCT_KEYS))) metaStored();
             }}
@@ -1000,6 +1018,7 @@ export default function DeckApp() {
               storage.del(KEYS.gates);
               for (const k of ESE_KEYS) refusedKeys.current.delete(k);
               const m = { ...navMeta, eseAt: null, eseFiles: [] };
+              delete m.eseParts;
               delete m.eseGen;
               setNavMeta(m);
               if (storage.set(KEYS.navMeta, metaToStore(m, ESE_KEYS))) metaStored();
@@ -1210,6 +1229,8 @@ export default function DeckApp() {
               [KEYS.firBounds]: () => firBounds,
               [KEYS.gates]: () => gates,
               [KEYS.navMeta]: () => navMeta,
+              // (the PREVIEW tray's MAPS choice, which only the tray holds)
+              [KEYS.previewMaps]: () => mapsChoice.now || {},
             };
             const failed: string[] = [];
             if (!slots.writeSlot(slotNameRef.current, scenarioRef.current))

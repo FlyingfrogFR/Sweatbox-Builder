@@ -187,6 +187,10 @@ export function switchLayers(
 
 /** Every unit's choice as read back from storage: unit -> path -> true / false,
  *  and nothing else (anything can be in there). */
+/** The MAPS choice as the tray last made it. Kept here too so that FREE SPACE
+ *  (STORAGE FULL) can store it when the tray's own write was refused. */
+export const mapsChoice: { now: Record<string, LayerPick> | null } = { now: null };
+
 export function readPicks(raw: unknown): Record<string, LayerPick> {
   const out: Record<string, LayerPick> = {};
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;

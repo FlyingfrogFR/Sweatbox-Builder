@@ -11,7 +11,7 @@
 // Read-only: the tray never changes the scenario or the navdata. It is Stage
 // 1 — a tester, not a simulator the trainee controls. Drawing is ported from
 // the standalone scenario tester (app.js); the engine is src/sim/engine.ts.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Tray } from "../Tray";
 import { DeckKey, Latch } from "../ui";
 import * as E from "../../sim/engine";
@@ -213,13 +213,17 @@ export function PreviewTray({
   );
   const layers = useMemo(() => (unit ? M.layersFor(unit) : []), [unit]);
   const [layersReady, setLayersReady] = useState(0);
+  // the unit whose maps have been fetched (MAPS marks one that never came)
+  const [fetched, setFetched] = useState<typeof layers | null>(null);
   useEffect(() => {
     if (!open || !layers.length) return;
     let live = true;
     // Every layer of the unit, shown or not: runway and sector activation
     // rules often live in layers that are off by default.
     M.loadLayers(layers.map((l) => l.path)).then(() => {
-      if (live) setLayersReady((n) => n + 1);
+      if (!live) return;
+      setLayersReady((n) => n + 1);
+      setFetched(layers);
     });
     return () => {
       live = false;
@@ -248,17 +252,22 @@ export function PreviewTray({
     else delete all[id];
     mapPicksRef.current = all;
     setMapPicks(all);
+    // (a write that storage refuses is retried by FREE SPACE, from here)
+    M.mapsChoice.now = all;
     if (Object.keys(all).length) storage.set(KEYS.previewMaps, all);
     else storage.del(KEYS.previewMaps);
   };
   const [mapsOpen, setMapsOpen] = useState(false);
   const mapsBox = useRef<HTMLSpanElement>(null);
   // The menu closes on a click anywhere else, with the tray, and when the
-  // unit changes under it.
+  // unit changes under it. A click on the scope that closes it does nothing
+  // else there: it does not also drop the selection or a pick half made.
   useEffect(() => {
     if (!mapsOpen) return;
     const away = (e: PointerEvent) => {
-      if (!mapsBox.current?.contains(e.target as Node)) setMapsOpen(false);
+      if (mapsBox.current?.contains(e.target as Node)) return;
+      setMapsOpen(false);
+      if (e.target === cvRef.current) e.stopPropagation();
     };
     window.addEventListener("pointerdown", away, true);
     return () => window.removeEventListener("pointerdown", away, true);
@@ -382,6 +391,22 @@ export function PreviewTray({
 
   // ---------- canvases ----------
   const boxRef = useRef<HTMLDivElement>(null);
+  // Its rows scroll inside the scope: the list never reaches past the
+  // scope's bottom edge, however small the window.
+  const mapsRows = useRef<HTMLDivElement>(null);
+  const [mapsRoom, setMapsRoom] = useState(420);
+  useLayoutEffect(() => {
+    if (!mapsOpen) return;
+    const fit = () => {
+      const box = boxRef.current?.getBoundingClientRect();
+      const rows = mapsRows.current?.getBoundingClientRect();
+      // (20 px: the list's own padding and border below the rows, and a little air)
+      if (box && rows) setMapsRoom(Math.max(60, Math.min(420, box.bottom - rows.top - 20)));
+    };
+    fit();
+    window.addEventListener("resize", fit);
+    return () => window.removeEventListener("resize", fit);
+  }, [mapsOpen, full]); // eslint-disable-line react-hooks/exhaustive-deps
   const cvRef = useRef<HTMLCanvasElement>(null);
   const tlRef = useRef<HTMLCanvasElement>(null);
   const seekRef = useRef<HTMLInputElement>(null);
@@ -1041,6 +1066,8 @@ export function PreviewTray({
       // The tray's own time slider keeps the keys (its native 1 s arrow
       // step is replaced by the tray's 30 s / 5 min).
       if (tg?.closest?.("input,select,textarea") && tg !== seekRef.current) return;
+      // …and a row of the MAPS list its Space: it is a checkbox.
+      if (e.code === "Space" && tg?.closest?.('[role="checkbox"]')) return;
       if (e.code === "Space") {
         e.preventDefault();
         togglePlay();
@@ -1073,8 +1100,12 @@ export function PreviewTray({
     const onEsc = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || document.querySelector('[aria-modal="true"], .sr-menu')) return;
       const L = live.current;
-      if (L.mapsOpen) setMapsOpen(false);
-      else if (L.meas.first !== null) setMeas((m) => ({ ...m, first: null }));
+      if (L.mapsOpen) {
+        // (the focus goes back to the key when it was in the list that goes)
+        const key = mapsBox.current?.querySelector("button");
+        if (mapsBox.current?.contains(document.activeElement)) key?.focus();
+        setMapsOpen(false);
+      } else if (L.meas.first !== null) setMeas((m) => ({ ...m, first: null }));
       else if (L.full) setFull(false);
       else return;
       e.stopImmediatePropagation();
@@ -1271,6 +1302,7 @@ export function PreviewTray({
                   }}
                   badge={`${shown.size}/${layers.length}`}
                   title="Maps of this unit: switch on or off what the replay draws"
+                  expanded={mapsOpen}
                 >
                   MAPS
                 </DeckKey>
@@ -1318,17 +1350,21 @@ export function PreviewTray({
                         size="sm"
                         className="flex-none"
                         onClick={() => switchMaps([], null)}
-                        disabled={!mapPick}
+                        disabled={layers.every((l) => shown.has(l.path) === l.on)}
                         title="Back to the maps this unit shows by default"
                       >
                         DEFAULT
                       </DeckKey>
                     </div>
-                    <div className="flex flex-col max-h-[min(56vh,420px)] overflow-y-auto -mx-1">
+                    <div
+                      ref={mapsRows}
+                      className="flex flex-col overflow-y-auto -mx-1"
+                      style={{ maxHeight: mapsRoom }}
+                    >
                       {layers.map((l) => {
                         const on = shown.has(l.path);
-                        // (once the unit's maps have been fetched, one that is not there never came)
-                        const missing = layersReady > 0 && !M.mapFile(l.path);
+                        // (once THIS unit's maps have been fetched, one that is not there never came)
+                        const missing = fetched === layers && !M.mapFile(l.path);
                         return (
                           <button
                             key={l.path}

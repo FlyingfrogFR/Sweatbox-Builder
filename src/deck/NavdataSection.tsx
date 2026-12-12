@@ -22,13 +22,14 @@ import { storage, storageUsage, KEYS } from "../state/storage";
 import {
   combineSct,
   combineEse,
-  sctTakeOrder,
-  eseTakeOrder,
+  sctTake,
+  eseTake,
   sctChanged,
   eseChanged,
   emptySct,
   emptyEse,
   fileList,
+  partList,
   namedFirst,
   oldEse,
   starsThrough,
@@ -46,6 +47,8 @@ interface NavFile {
   kind: NavKind;
   name: string;
   data: any;
+  /** the entry of the loaded file list this file stands for by what it holds (navMerge Take) */
+  stands?: number;
 }
 const PASTED = "pasted text";
 const SCT_KEYS = [KEYS.waypoints, KEYS.airports, KEYS.runways];
@@ -323,20 +326,32 @@ export function NavdataSection({
     // "Merged" only where there was something to merge into.
     const intoSct = mode === "merge" && sctLoaded;
     const intoEse = mode === "merge" && eseLoaded;
+    // With the names, where each file's entries start in the lists (parts):
+    // a later load knows a file by what it brought, whatever it is called.
+    const named = (l: NavFile[]) => l.map((g) => g.name);
+    const stood = (l: NavFile[]) => l.map((g) => g.stands ?? -1);
     onLoadNav({
       sct: plan.sct && {
         data: plan.sct.data,
-        files: fileList(
+        files: fileList(navMeta?.sctFiles, named(sct), intoSct, stood(sct)),
+        parts: partList(
+          navMeta?.sctParts,
           navMeta?.sctFiles,
-          sct.map((g) => g.name),
+          [waypoints.length, airports.length, runways.length],
+          named(sct),
+          plan.sct.from,
           intoSct,
         ),
       },
       ese: plan.ese && {
         data: plan.ese.data,
-        files: fileList(
+        files: fileList(navMeta?.eseFiles, named(ese), intoEse, stood(ese)),
+        parts: partList(
+          navMeta?.eseParts,
           navMeta?.eseFiles,
-          ese.map((g) => g.name),
+          [positions.length, stars.length],
+          named(ese),
+          plan.ese.from,
           intoEse,
         ),
       },
@@ -444,25 +459,35 @@ export function NavdataSection({
     }
     // Among the files of one load the first one wins a name, a runway, a
     // position, and a picker lists files in an order of its own. With data
-    // loaded, the files are taken in the order they were loaded in: by the
-    // loaded file list where it names them, and where it has an entry it
-    // cannot name ("earlier data", pasted text, another file name) by what
-    // the loaded lists show (navMerge: the order to take a batch in). Files
-    // that are new follow as picked. With nothing loaded: as picked.
+    // loaded, the files are taken in the order they were loaded in: a file
+    // the loaded list names takes that place; one it does not name can stand
+    // for an entry no picked file is named after ("earlier data", pasted
+    // text, another file name) when it holds what that entry brought
+    // (navMerge: the order to take a batch in). Files that are new follow as
+    // picked. With nothing loaded: as picked.
     const loadedSct = listOf(navMeta?.sctFiles);
     const loadedEse = listOf(navMeta?.eseFiles);
     const of = (kind: NavKind) => got.filter((g) => g.kind === kind);
+    const taken = (l: NavFile[], t: { order: number[]; stands: number[] }) =>
+      t.order.map((i, j) => ({ ...l[i], stands: t.stands[j] }));
     const sct0 = of("sct");
     const ese0 = of("ese");
     const sct = sctLoaded
-      ? sctTakeOrder({ waypoints, airports, runways }, loadedSct, sct0).map((i) => sct0[i])
+      ? taken(
+          sct0,
+          sctTake({ waypoints, airports, runways }, navMeta?.sctFiles, navMeta?.sctParts, sct0),
+        )
       : sct0;
     const ese = eseLoaded
-      ? eseTakeOrder(
-          { positions, stars, copx, gates, firBounds: firBounds || {} },
-          loadedEse,
+      ? taken(
           ese0,
-        ).map((i) => ese0[i])
+          eseTake(
+            { positions, stars, copx, gates, firBounds: firBounds || {} },
+            navMeta?.eseFiles,
+            navMeta?.eseParts,
+            ese0,
+          ),
+        )
       : ese0;
     const inWay = [sct.length && sctLoaded ? "Sector" : "", ese.length && eseLoaded ? "ESE" : ""]
       .filter(Boolean)

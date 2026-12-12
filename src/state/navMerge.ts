@@ -439,7 +439,10 @@ const sumCount = (base: number, total: number, steps: Count[]): Count =>
   );
 const uniq = (l: string[]) => [...new Set(l)];
 
-export function combineSct(base: SctData, files: SctData[]): { data: SctData; stats: SctStats } {
+export function combineSct(
+  base: SctData,
+  files: SctData[],
+): { data: SctData; stats: SctStats; from: number[][] } {
   let data: SctData = {
     waypoints: base.waypoints || [],
     airports: base.airports || [],
@@ -452,7 +455,10 @@ export function combineSct(base: SctData, files: SctData[]): { data: SctData; st
   const loadedApt = new Set(data.airports.map((a) => up(a?.name)));
   const loadedRwy = new Set(data.runways.map(runwayKey));
   const steps: ReturnType<typeof sctStep>[] = [];
+  // where each file's entries start (partList)
+  const from: number[][] = [];
   for (const f of files) {
+    from.push([data.waypoints.length, data.airports.length, data.runways.length]);
     const m = sctStep(data, f);
     data = m.data;
     steps.push(m);
@@ -461,6 +467,7 @@ export function combineSct(base: SctData, files: SctData[]): { data: SctData; st
   const apts = uniq(steps.flatMap((s) => s.a.elsewhere));
   return {
     data,
+    from,
     stats: {
       waypoints: sumCount(
         (base.waypoints || []).length,
@@ -492,7 +499,10 @@ export function combineSct(base: SctData, files: SctData[]): { data: SctData; st
   };
 }
 
-export function combineEse(base: EseData, files: EseData[]): { data: EseData; stats: EseStats } {
+export function combineEse(
+  base: EseData,
+  files: EseData[],
+): { data: EseData; stats: EseStats; from: number[][] } {
   let data: EseData = {
     positions: base.positions || [],
     stars: base.stars || [],
@@ -503,7 +513,9 @@ export function combineEse(base: EseData, files: EseData[]): { data: EseData; st
   const before = Object.keys(data.firBounds);
   const loadedPos = new Set(data.positions.map(positionKey));
   const steps: ReturnType<typeof eseStep>[] = [];
+  const from: number[][] = [];
   for (const f of files) {
+    from.push([data.positions.length, data.stars.length]);
     const m = eseStep(data, f);
     data = m.data;
     steps.push(m);
@@ -511,6 +523,7 @@ export function combineEse(base: EseData, files: EseData[]): { data: EseData; st
   const was = new Set(before);
   return {
     data,
+    from,
     stats: {
       positions: sumCount(
         (base.positions || []).length,
@@ -581,211 +594,328 @@ export function oldEse(
 // — must take them in the order they were loaded in, or what the first
 // package won goes to another.
 //
-// 1. The loaded file list comes first. Picked files it names are taken in its
-//    order, whatever they hold: a newer cycle keeps its package's place.
-// 2. The list may hold entries no picked file answers to — "earlier data"
-//    (navdata from before 7.15.0), pasted text, a file left out or come back
-//    under a new name. Only that many of the other picked files can be loaded
-//    packages, and only if they look it: nearly all their names are loaded
-//    (LOADED_SHARE). Where such a file belongs among the listed ones is read
-//    from the loaded lists themselves — a list is the first file's entries,
-//    then what the second added, and so on, so the file that holds the most
-//    of the head of what is still to be accounted for was loaded next. That
-//    is counted on names first, by amount: a newer cycle still holds its
-//    package's names, whatever it moved or revised. Only where names leave
-//    two files level do whole entries decide (a name two packages place
-//    differently is loaded as the first one's).
-// 3. Every other file is new: after those, in the order picked. A file that
-//    was never loaded is never put ahead of one that was.
+// The loaded file list (sb:meta sctFiles / eseFiles) says that order. With it
+// the deck keeps where each load's entries START in the loaded lists
+// (sctParts / eseParts): a merge only appends, so the entries from one start
+// to the next are what that file brought — its stretch.
 //
-// With the files that were loaded, unchanged, the result is the loaded data
-// again: the order is theirs, except between files of which one holds
-// everything the other does, where it makes no difference.
+// 1. A picked file the list names takes that entry's place, whatever it holds.
+// 2. An entry no picked file is named after ("earlier data", pasted text, a
+//    file that comes back under another name) can be stood for by one other
+//    picked file: one that holds nearly all the names the entry brought, AND
+//    nearly all of whose own names the lists held by the end of that stretch
+//    (LOADED_SHARE, both ways: a neighbouring region's file holds much of a
+//    package but not that much of it, or holds it and much else; the file
+//    that brought the stretch had all its names there by then). One file per
+//    entry and one entry per file, the best fit overall; whole entries
+//    decide between files that hold the same names.
+// 3. Every other file is new: after those, in the order picked.
+//
+// A name here is what a next cycle keeps: a fix's or an airport's name, a
+// runway's airport and ends, a position's callsign, a STAR without its
+// validity number (ROXOG1H is ROXOG2H a cycle later).
+//
+// With the files that were loaded, each once and unchanged, under any names,
+// the order is the loaded one and a REPLACE by all of them is the loaded data
+// again. Data stored before 7.15.0 is one stretch, all of it. Where the
+// starts are not known for a list of several files (a bundle from elsewhere),
+// rules 1 and 3 are all there is. A file that brought no entry (everything in
+// it was loaded) has no stretch to be known by: it is new, and changes
+// nothing wherever it goes while the files before it are there.
+//
+// A file MERGED while it stands for an entry is named beside that entry
+// (fileList), not at the end: its package keeps its place in the order. In
+// the refresh after such a merge the package comes first again, so what its
+// newer copy added then wins over the packages loaded in between.
 
-/** One loaded list and each file's list of the same kind, under one key. */
+/** Where the entries of one load start in the loaded lists: the file's name,
+ *  then one start per list — sector data: waypoints, airports, runways; ESE
+ *  data: positions, STARs. */
+export type Part = [string, ...number[]];
+
+/** The order to take picked files in (indices into them), and for each file
+ *  TAKEN the entry of the loaded list it stands for by what it holds (rule 2),
+ *  or -1. */
+export interface Take {
+  order: number[];
+  stands: number[];
+}
+
+/** A file stands for a loaded entry when it holds at least this share of the
+ *  names the entry brought, and at least this share of its own names was in
+ *  the lists by the end of the entry's stretch. A next cycle drops and adds
+ *  few; the files of two neighbouring regions share less than this one way
+ *  or the other. */
+export const LOADED_SHARE = 0.9;
+
+export const EARLIER = "earlier data";
+
+/** The loaded file names as kept (a bundle from elsewhere may hold anything
+ *  there); data that has none is earlier data. */
+export function loadedList(kept: unknown): string[] {
+  const l = Array.isArray(kept)
+    ? uniq(kept.filter((x): x is string => typeof x === "string" && !!x))
+    : [];
+  return l.length ? l : [EARLIER];
+}
+
+/** The parts as kept, when they can be gone by: well formed, of names the
+ *  list has, in step with each other and within the lists. */
+function readParts(kept: unknown, listed: string[], lengths: number[]): Part[] | null {
+  if (!Array.isArray(kept) || !kept.length) return null;
+  const last = lengths.map(() => 0);
+  for (const p of kept) {
+    if (!Array.isArray(p) || p.length !== lengths.length + 1) return null;
+    if (typeof p[0] !== "string" || !listed.includes(p[0])) return null;
+    for (let c = 0; c < lengths.length; c++) {
+      const n = p[c + 1];
+      if (!Number.isInteger(n) || n < last[c] || n > lengths[c]) return null;
+      last[c] = n;
+    }
+  }
+  return kept as Part[];
+}
+/** …or what stands in for them: one file is all of the data; of several
+ *  nothing is known. */
+const partsOf = (kept: unknown, listed: string[], lengths: number[]): Part[] =>
+  readParts(kept, listed, lengths) ||
+  (listed.length === 1 ? [[listed[0], ...lengths.map(() => 0)]] : []);
+
+/** One loaded list and each picked file's list of the same kind. */
 interface Reading {
   loaded: any[] | undefined;
   files: (any[] | undefined)[];
-  key: (x: any) => string;
+  /** what a next cycle keeps of an entry */
+  name: (x: any) => string;
+  /** the whole entry */
+  entry: (x: any) => string;
 }
 
-/** A file counts as one of the loaded packages, or a newer cycle of one, when
- *  at least this share of its names is loaded: every name of a package that
- *  was loaded is, whoever won it, and a new cycle adds few. Not proof — the
- *  ESE files of two neighbouring regions can share this much — which is why
- *  it only ever fills an entry of the list that no picked file answers to. */
-export const LOADED_SHARE = 0.9;
-
-/** The order to take the picked files in (indices into `names`). `listed` is
- *  the loaded file list; `pairs` are the lists read both ways: the reading by
- *  name and the reading by entry. */
-function takeOrder(
-  readings: Reading[],
-  pairs: [number, number][],
-  listed: string[],
-  names: string[],
-): number[] {
-  const byName = pairs.map(([n]) => n);
-  const all = names.map((_, i) => i);
-  const slot = (i: number) => listed.indexOf(names[i]);
-  const placed = all.filter((i) => slot(i) >= 0).sort((a, b) => slot(a) - slot(b) || a - b);
-  const others = all.filter((i) => slot(i) < 0);
-  // entries of the list no picked file answers to (a list with none at all is
-  // one such entry: the loaded data came from somewhere)
-  const open = Math.max(listed.length, 1) - new Set(placed.map(slot)).size;
-  if (names.length < 2 || open <= 0) return [...placed, ...others];
-
-  const has = readings.map((r) => r.files.map((f) => new Set((f || []).map(r.key))));
-  const seq = readings.map((r) => [...new Set((r.loaded || []).map(r.key))]);
-  const was = seq.map((q) => new Set(q));
-  const loadedPackage = (i: number) => {
-    let mine = 0;
-    let there = 0;
-    for (const r of byName)
-      for (const k of has[r][i]) {
-        mine++;
-        if (was[r].has(k)) there++;
-      }
-    // (a file with no names at all — an ESE of sectors and COPX only — cannot be
-    // judged this way: its entries decide)
-    return there >= LOADED_SHARE * mine;
-  };
-  const cands = others.filter(loadedPackage);
-  if (!cands.length) return [...placed, ...others];
-
-  /** These files in the order the loaded lists were built in; `set` is in the
-   *  order to fall back on. Listed files keep the list's order among them. */
-  const built = (set: number[]) => {
-    const left = new Set(set);
-    const taken = readings.map(() => new Set<string>());
-    const order: number[] = [];
-    while (left.size) {
-      const nextListed = placed.find((i) => left.has(i));
-      const eligible = set.filter((i) => left.has(i) && (slot(i) < 0 || i === nextListed));
-      let first = eligible[0];
-      if (eligible.length > 1) {
-        // How much each holds of the head of what is left: per reading, as
-        // many keys from the front as the one that holds the fewest holds in
-        // all — the same stretch for everyone. (A reading in which one of
-        // them has no entry of any kind says nothing between them.)
-        const head = (r: number): number[] => {
-          if (eligible.some((i) => !has[r][i].size)) return eligible.map(() => 0);
-          const rest = seq[r].filter((k) => {
-            if (taken[r].has(k)) return false;
-            for (const i of left) if (has[r][i].has(k)) return true;
-            return false;
-          });
-          const holds = (i: number, upTo: number) => {
-            let h = 0;
-            for (let j = 0; j < upTo; j++) if (has[r][i].has(rest[j])) h++;
-            return h;
-          };
-          const inAll = eligible.map((i) => holds(i, rest.length)).filter((m) => m > 0);
-          const width = inAll.length ? Math.min(...inAll) : 0;
-          return eligible.map((i) => holds(i, width));
-        };
-        const sum = (rs: number[]) =>
-          rs.map(head).reduce(
-            (t, h) => t.map((n, j) => n + h[j]),
-            eligible.map(() => 0),
-          );
-        // Names first: a newer cycle still holds its package's names, whatever
-        // it moved or revised. Whole entries only where names cannot tell.
-        const names = sum(byName);
-        const entries = sum(readings.map((_, r) => r).filter((r) => !byName.includes(r)));
-        // Equal in both: the file loaded next lost nothing — every entry of it
-        // whose name is still to be accounted for is loaded as it has it.
-        const lost = (i: number) => {
-          let n = 0;
-          for (const [byKey, byEntry] of pairs) {
-            const key = readings[byKey].key;
-            const entry = readings[byEntry].key;
-            for (const x of readings[byKey].files[i] || []) {
-              const k = key(x);
-              if (was[byKey].has(k) && !taken[byKey].has(k) && !was[byEntry].has(entry(x))) n++;
-            }
-          }
-          return n;
-        };
-        let best = [-1, -1, 0];
-        eligible.forEach((i, j) => {
-          const mine = [names[j], entries[j], 0];
-          const d = mine[0] - best[0] || mine[1] - best[1];
-          if (d < 0) return;
-          mine[2] = -lost(i);
-          if (d > 0 || mine[2] > best[2]) [first, best] = [i, mine];
-        });
-      }
-      order.push(first);
-      left.delete(first);
-      readings.forEach((_, r) => {
-        for (const k of has[r][first]) taken[r].add(k);
+function takeOrder(readings: Reading[], kept: unknown, keptParts: unknown, names: string[]): Take {
+  const listed = loadedList(kept);
+  const slot = names.map((n) => listed.indexOf(n));
+  const stands = names.map(() => -1);
+  const open = listed.map((_, e) => e).filter((e) => !slot.includes(e));
+  const free = names.map((_, i) => i).filter((i) => slot[i] < 0);
+  if (open.length && free.length) {
+    const lists = readings.map((r) => r.loaded || []);
+    const parts = partsOf(
+      keptParts,
+      listed,
+      lists.map((l) => l.length),
+    );
+    // what each open entry brought, list by list (keys of two lists kept
+    // apart), and where its last stretch ends
+    type Brought = { names: Set<string>; entries: Set<string>; ends: number[] };
+    const brought = new Map<number, Brought>();
+    parts.forEach((p, j) => {
+      const e = listed.indexOf(p[0]);
+      if (!open.includes(e)) return;
+      const b = brought.get(e) || {
+        names: new Set<string>(),
+        entries: new Set<string>(),
+        ends: [],
+      };
+      brought.set(e, b);
+      readings.forEach((r, c) => {
+        const to = j + 1 < parts.length ? (parts[j + 1][c + 1] as number) : lists[c].length;
+        for (let i = p[c + 1] as number; i < to; i++) {
+          b.names.add(`${c}:${r.name(lists[c][i])}`);
+          b.entries.add(`${c}:${r.entry(lists[c][i])}`);
+        }
+        b.ends[c] = to;
       });
+    });
+    // where each loaded name first is, to tell what the lists held by then
+    const first = readings.map((r, c) => {
+      const at = new Map<string, number>();
+      lists[c].forEach((x, i) => {
+        const k = r.name(x);
+        if (!at.has(k)) at.set(k, i);
+      });
+      return at;
+    });
+    // How well a free file fits an open entry — the share of the names the
+    // entry brought that it holds, of the entries, and of its own names that
+    // the lists held by the end of that stretch (the file that brought it had
+    // them all there) — or nothing, below LOADED_SHARE in the first or last.
+    type Fit = [number, number, number];
+    const fit = new Map<string, Fit>();
+    for (const i of free) {
+      const mine = readings.map((r) => new Set((r.files[i] || []).map(r.name)));
+      const whole = readings.map((r) => new Set((r.files[i] || []).map(r.entry)));
+      const size = mine.reduce((n, m) => n + m.size, 0);
+      if (!size) continue;
+      const has = (set: Set<string>[], k: string) => {
+        const c = k.indexOf(":");
+        return set[+k.slice(0, c)].has(k.slice(c + 1));
+      };
+      for (const [e, b] of brought) {
+        if (!b.names.size) continue;
+        let held = 0;
+        for (const k of b.names) if (has(mine, k)) held++;
+        if (held < LOADED_SHARE * b.names.size) continue;
+        let there = 0;
+        mine.forEach((m, c) => {
+          for (const k of m) if ((first[c].get(k) ?? Infinity) < b.ends[c]) there++;
+        });
+        if (there < LOADED_SHARE * size) continue;
+        let same = 0;
+        for (const k of b.entries) if (has(whole, k)) same++;
+        fit.set(`${i}:${e}`, [held / b.names.size, same / b.entries.size, there / size]);
+      }
     }
-    return order;
-  };
-  let core = built([...placed, ...cands]);
-  if (cands.length > open) {
-    // more look-alikes than entries to fill: the ones the lists put first
-    const standIns = core.filter((i) => slot(i) < 0).slice(0, open);
-    core = built([...placed, ...cands.filter((i) => standIns.includes(i))]);
+    // The best fit overall: the most of the names, then of the entries, then
+    // of the files' own names. Of equal fits, the one that leaves the earlier
+    // entry open stays — a file holds every entry of its own stretch and can
+    // hold every entry of an earlier one, never of a later one — then the
+    // file picked first.
+    const better = (a: Fit, b: Fit) => {
+      for (let n = 0; n < 3; n++) if (Math.abs(a[n] - b[n]) > 1e-9) return a[n] > b[n];
+      return false;
+    };
+    const entries = [...brought.keys()]
+      .filter((e) => free.some((i) => fit.has(`${i}:${e}`)))
+      .sort((a, b) => a - b);
+    const fitting = free.filter((i) => entries.some((e) => fit.has(`${i}:${e}`)));
+    type Best = { score: Fit; pairs: [number, number][] };
+    const seen = new Map<string, Best>();
+    const best = (at: number, used: number[]): Best => {
+      if (at === entries.length) return { score: [0, 0, 0], pairs: [] };
+      const key = `${at}|${used.join()}`;
+      const known = seen.get(key);
+      if (known) return known;
+      const e = entries[at];
+      let top = best(at + 1, used);
+      for (const i of fitting) {
+        const f = fit.get(`${i}:${e}`);
+        if (!f || used.includes(i)) continue;
+        const rest = best(
+          at + 1,
+          [...used, i].sort((a, b) => a - b),
+        );
+        const mine: Best = {
+          score: [rest.score[0] + f[0], rest.score[1] + f[1], rest.score[2] + f[2]],
+          pairs: [[i, e], ...rest.pairs],
+        };
+        if (better(mine.score, top.score)) top = mine;
+      }
+      seen.set(key, top);
+      return top;
+    };
+    if (fitting.length <= 12) for (const [i, e] of best(0, []).pairs) stands[i] = e;
+    else {
+      // (more look-alikes than anyone picks: the best fits first, one by one)
+      const pairs = [...fit.entries()]
+        .map(([k, f]) => ({ i: +k.split(":")[0], e: +k.split(":")[1], f }))
+        .sort((a, b) => (better(a.f, b.f) ? -1 : better(b.f, a.f) ? 1 : a.e - b.e || a.i - b.i));
+      const taken = new Set<number>();
+      for (const { i, e } of pairs) {
+        if (stands[i] >= 0 || taken.has(e)) continue;
+        stands[i] = e;
+        taken.add(e);
+      }
+    }
   }
-  return [...core, ...others.filter((i) => !core.includes(i))];
+  const place = (i: number) => (slot[i] >= 0 ? slot[i] : stands[i] >= 0 ? stands[i] : Infinity);
+  const order = names.map((_, i) => i).sort((a, b) => place(a) - place(b) || a - b);
+  return { order, stands: order.map((i) => stands[i]) };
 }
 
 const nameKey = (x: any) => up(x?.name);
 const fixEntry = (x: any) => `${up(x?.name)}|${x?.type}|${x?.lat}|${x?.lon}`;
 const whole = (x: any) => JSON.stringify(x);
-const starName = (x: any) => `${up(x?.airport)}|${up(x?.runway)}|${x?.name}`;
+/** A STAR without its validity numbers: MOPIL9ExLORNI1E → MOPILxLORNI. */
+const starFamily = (x: any) =>
+  `${up(x?.airport)}|${up(x?.runway)}|${up(x?.name).replace(/\d+[A-Z]?(?=X|$)/g, "")}`;
 
-/** The order to take picked sector files in, given the loaded sector data and
- *  the loaded file list (indices into `files`). */
-export function sctTakeOrder(
+/** The order to take picked sector files in, given the loaded sector data,
+ *  the loaded file list and the parts kept with it. */
+export function sctTake(
   loaded: SctData,
-  listed: string[],
+  kept: unknown,
+  keptParts: unknown,
   files: { name: string; data: SctData }[],
-): number[] {
-  const read = (pick: (d: SctData) => any[], ...keys: ((x: any) => string)[]) =>
-    keys.map((key) => ({ loaded: pick(loaded), files: files.map((f) => pick(f.data)), key }));
+): Take {
+  const read = (
+    pick: (d: SctData) => any[],
+    name: (x: any) => string,
+    entry: (x: any) => string,
+  ): Reading => ({ loaded: pick(loaded), files: files.map((f) => pick(f.data)), name, entry });
   return takeOrder(
     [
-      ...read((d) => d.waypoints, nameKey, fixEntry),
-      ...read((d) => d.airports, nameKey, fixEntry),
-      ...read((d) => d.runways, runwayKey, whole),
+      read((d) => d.waypoints, nameKey, fixEntry),
+      read((d) => d.airports, nameKey, fixEntry),
+      read((d) => d.runways, runwayKey, whole),
     ],
-    [
-      [0, 1],
-      [2, 3],
-      [4, 5],
-    ],
-    listed,
+    kept,
+    keptParts,
     files.map((f) => f.name),
   );
 }
 
-/** The same for ESE files: positions and STARs by name and by entry, COPX and
- *  gates by entry. */
-export function eseTakeOrder(
+/** The same for ESE files, known by their positions and STARs (COPX and
+ *  gates have no name a next cycle keeps; a file of sectors only is new). */
+export function eseTake(
   loaded: EseData,
-  listed: string[],
+  kept: unknown,
+  keptParts: unknown,
   files: { name: string; data: EseData }[],
-): number[] {
-  const read = (pick: (d: EseData) => any[], ...keys: ((x: any) => string)[]) =>
-    keys.map((key) => ({ loaded: pick(loaded), files: files.map((f) => pick(f.data)), key }));
+): Take {
+  const read = (
+    pick: (d: EseData) => any[],
+    name: (x: any) => string,
+    entry: (x: any) => string,
+  ): Reading => ({ loaded: pick(loaded), files: files.map((f) => pick(f.data)), name, entry });
   return takeOrder(
     [
-      ...read((d) => d.positions, positionKey, whole),
-      ...read((d) => d.stars, starName, starKey),
-      ...read((d) => d.copx, copxKey),
-      ...read((d) => d.gates, gateKey),
+      read(
+        (d) => d.positions,
+        (x) => up(x?.callsign),
+        whole,
+      ),
+      read((d) => d.stars, starFamily, starKey),
     ],
-    [
-      [0, 1],
-      [2, 3],
-    ],
-    listed,
+    kept,
+    keptParts,
     files.map((f) => f.name),
   );
+}
+
+/** The loaded file names after a load: a REPLACE starts the list; a MERGE
+ *  keeps it and adds the names it does not have — after the entry a file
+ *  stands for (`stands`, as sctTake gave it for the files taken), so the list
+ *  stays in the order of the packages; at the end otherwise. */
+export function fileList(
+  prev: unknown,
+  add: string[],
+  keep: boolean,
+  stands: number[] = [],
+): string[] {
+  if (!keep) return uniq(add);
+  const was = loadedList(prev);
+  const beside = was.map(() => [] as string[]);
+  const tail: string[] = [];
+  add.forEach((n, j) => {
+    if (was.includes(n) || tail.includes(n) || beside.some((l) => l.includes(n))) return;
+    (beside[stands[j]] || tail).push(n);
+  });
+  return [...was.flatMap((n, e) => [n, ...beside[e]]), ...tail];
+}
+
+/** The parts after a load. `from` are the starts of the files taken, in the
+ *  order taken (combineSct, combineEse); `lengths` those of the loaded lists
+ *  BEFORE the load, which the parts kept so far are checked against. */
+export function partList(
+  prev: unknown,
+  kept: unknown,
+  lengths: number[],
+  add: string[],
+  from: number[][],
+  keep: boolean,
+): Part[] {
+  const mine = add.map((n, j): Part => [n, ...from[j]]);
+  return keep ? [...partsOf(prev, loadedList(kept), lengths), ...mine] : mine;
 }
 
 // ---------- what a REPLACE would change of what is loaded ----------
@@ -868,15 +998,6 @@ export function namedFirst(names: string[]): string[] {
     .sort((a, b) => a.r - b.r || a.i - b.i)
     .map((x) => x.n);
 }
-
-/** The loaded file names after a load: a merge adds to the list, anything else starts it. */
-export function fileList(prev: unknown, add: string[], keep: boolean): string[] {
-  if (!keep) return uniq(add);
-  const was = Array.isArray(prev) ? prev.filter((x) => typeof x === "string" && x) : [];
-  // Data loaded before names were kept (or from a bundle without them) is still in there.
-  return uniq([...(was.length ? was : [EARLIER]), ...add]);
-}
-export const EARLIER = "earlier data";
 
 /** Characters a value takes in storage. */
 export const storedChars = (v: unknown) => JSON.stringify(v ?? null).length;

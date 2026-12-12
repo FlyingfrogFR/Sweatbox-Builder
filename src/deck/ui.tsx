@@ -23,6 +23,7 @@ export function DeckKey({
   title,
   disabled = false,
   id,
+  expanded, // undefined = opens nothing; boolean = the list it opens is open / closed
 }: any) {
   const cls = [
     "dk-key",
@@ -37,7 +38,15 @@ export function DeckKey({
     .filter(Boolean)
     .join(" ");
   return (
-    <button id={id} className={cls} onClick={onClick} title={title} disabled={disabled}>
+    <button
+      id={id}
+      className={cls}
+      onClick={onClick}
+      title={title}
+      disabled={disabled}
+      aria-expanded={expanded}
+      aria-haspopup={expanded === undefined ? undefined : true}
+    >
       {led !== undefined && <span className={`dk-led ${led ? "dk-on" : ""}`} />}
       {children}
       {badge !== undefined && <span className="dk-badge">{badge}</span>}

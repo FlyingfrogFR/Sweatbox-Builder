@@ -23,8 +23,10 @@ import {
   oldEse,
   starsThrough,
   storedChars,
-  sctTakeOrder,
-  eseTakeOrder,
+  sctTake,
+  eseTake,
+  partList,
+  loadedList,
   sctChanged,
   eseChanged,
   EARLIER,
@@ -33,6 +35,7 @@ import {
   SAME_PLACE_NM,
   type EseData,
   type SctData,
+  type Take,
 } from "../src/state/navMerge";
 
 // ---------- builders ----------
@@ -1332,595 +1335,960 @@ describe("oldEse — ESE data stored before 7.12.0", () => {
   });
 });
 
-describe("the order a batch is taken in — the loaded file list first, the loaded lists where it cannot tell", () => {
+// ---------- a deck in miniature ----------
+// The load steps of NavdataSection (readNav → planNav → applyNav) over the
+// pure functions: the order taken, the data, the file list and the parts.
+interface Kept {
+  data: any;
+  files?: unknown;
+  parts?: unknown;
+}
+const KINDS = {
+  sct: {
+    take: sctTake as (...a: any[]) => Take,
+    combine: combineSct as (...a: any[]) => { data: any; from: number[][] },
+    none: emptySct as () => any,
+    lens: (d: any) => [d.waypoints.length, d.airports.length, d.runways.length],
+  },
+  ese: {
+    take: eseTake as (...a: any[]) => Take,
+    combine: combineEse as (...a: any[]) => { data: any; from: number[][] },
+    none: emptyEse as () => any,
+    lens: (d: any) => [d.positions.length, d.stars.length],
+  },
+};
+type Kind = keyof typeof KINDS;
+function step(kind: Kind, was: Kept | null, picked: [string, any][], mode: "merge" | "replace") {
+  const k = KINDS[kind];
+  const files = picked.map(([name, data]) => ({ name, data }));
+  const t: Take = was
+    ? k.take(was.data, was.files, was.parts, files)
+    : { order: files.map((_, i) => i), stands: files.map(() => -1) };
+  const taken = t.order.map((i) => files[i]);
+  const keep = mode === "merge" && !!was;
+  const plan = k.combine(
+    keep ? was!.data : k.none(),
+    taken.map((f) => f.data),
+  );
+  const names = taken.map((f) => f.name);
+  return {
+    taken: names,
+    stands: t.stands,
+    data: plan.data,
+    files: fileList(was?.files, names, keep, t.stands),
+    parts: partList(
+      was?.parts,
+      was?.files,
+      k.lens(was ? was.data : k.none()),
+      names,
+      plan.from,
+      keep,
+    ),
+  };
+}
+/** Loaded one after the other: the first replaces, the others are merged. */
+const history = (kind: Kind, loads: [string, any][]) =>
+  loads.reduce<Kept | null>(
+    (was, f, i) => step(kind, was, [f], i ? "merge" : "replace"),
+    null,
+  ) as ReturnType<typeof step>;
+const perms = (l: number[]): number[][] =>
+  l.length < 2
+    ? [l]
+    : l.flatMap((x, i) => perms([...l.slice(0, i), ...l.slice(i + 1)]).map((p) => [x, ...p]));
+
+describe("the order a batch is taken in — by the loaded file list, and by what each file brought", () => {
   const wp = (name: string, lat: number, lon: number) => ({ name, lat, lon, type: "FIXES" });
+  const fixes = (...waypoints: any[]): SctData => ({ ...emptySct(), waypoints });
   // three packages that reuse each other's point names; loaded P, then Q, then R
-  const P: SctData = {
-    ...emptySct(),
-    waypoints: [wp("CF27", 48, 2), wp("CF09", 48.1, 2), wp("PONLY", 48.5, 2), wp("SHARE", 49, 3)],
-  };
-  const Q: SctData = {
-    ...emptySct(),
-    waypoints: [
-      wp("CF27", 44, 0),
-      wp("CF09", 44.1, 0),
-      wp("FI09", 44.2, 0),
-      wp("QONLY", 44.5, 0),
-      wp("SHARE", 49, 3),
-    ],
-  };
-  const R: SctData = {
-    ...emptySct(),
-    waypoints: [wp("CF27", 51, 5), wp("CF09", 51.1, 5), wp("FI09", 51.2, 5), wp("RONLY", 51.5, 5)],
-  };
-  const loaded = combineSct(emptySct(), [P, Q, R]).data;
-  const perms = (l: number[]): number[][] =>
-    l.length < 2
-      ? [l]
-      : l.flatMap((x, i) => perms([...l.slice(0, i), ...l.slice(i + 1)]).map((p) => [x, ...p]));
-  /** The names of the picked files, in the order taken. */
-  const taken = (was: SctData, listed: string[], picked: [string, SctData][]) =>
-    sctTakeOrder(
-      was,
-      listed,
-      picked.map(([name, data]) => ({ name, data })),
-    ).map((i) => picked[i][0]);
+  const P = fixes(wp("CF27", 48, 2), wp("CF09", 48.1, 2), wp("PONLY", 48.5, 2), wp("SHARE", 49, 3));
+  const Q = fixes(
+    wp("CF27", 44, 0),
+    wp("CF09", 44.1, 0),
+    wp("FI09", 44.2, 0),
+    wp("QONLY", 44.5, 0),
+    wp("SHARE", 49, 3),
+  );
+  const R = fixes(
+    wp("CF27", 51, 5),
+    wp("CF09", 51.1, 5),
+    wp("FI09", 51.2, 5),
+    wp("RONLY", 51.5, 5),
+  );
   const p: [string, SctData] = ["P.sct", P];
   const q: [string, SctData] = ["Q.sct", Q];
   const r: [string, SctData] = ["R.sct", R];
+  const pqr = history("sct", [p, q, r]);
+  /** Every fix of it somewhere else: no entry of it is as loaded, every name is. */
+  const moved = (d: SctData): SctData =>
+    fixes(...d.waypoints.map((w) => ({ ...w, lat: w.lat + 0.3 })));
+  const a: [string, EseData] = ["A.ese", A_ESE()];
+  const b: [string, EseData] = ["B.ese", B_ESE()];
 
+  it("the deck keeps, with the names, where each load's entries start", () => {
+    expect(pqr.data).toEqual(combineSct(emptySct(), [P, Q, R]).data);
+    expect(pqr.files).toEqual(["P.sct", "Q.sct", "R.sct"]);
+    // P's four fixes; Q added FI09 and QONLY; R added RONLY
+    expect(pqr.parts).toEqual([
+      ["P.sct", 0, 0, 0],
+      ["Q.sct", 4, 0, 0],
+      ["R.sct", 6, 0, 0],
+    ]);
+    // loaded as one batch: the same
+    const batch = step("sct", null, [p, q, r], "replace");
+    expect([batch.data, batch.files, batch.parts]).toEqual([pqr.data, pqr.files, pqr.parts]);
+    // a REPLACE starts afresh
+    const again = step("sct", pqr, [q], "replace");
+    expect([again.files, again.parts]).toEqual([["Q.sct"], [["Q.sct", 0, 0, 0]]]);
+    // airports and runways have their own starts
+    const apt = parseSectorFile(
+      sctText({ airports: [["LFAA", 48, 2]], runways: [rwy("LFAA", "09", "27")] }),
+    );
+    expect(step("sct", pqr, [["X.sct", apt]], "merge").parts.slice(-1)).toEqual([
+      ["X.sct", 7, 0, 0],
+    ]);
+    expect(history("sct", [["X.sct", apt], p]).parts).toEqual([
+      ["X.sct", 0, 0, 0],
+      ["P.sct", 0, 1, 1],
+    ]);
+    // ESE data: positions and STARs (A has two of each)
+    expect(history("ese", [a, b]).parts).toEqual([
+      ["A.ese", 0, 0],
+      ["B.ese", 2, 2],
+    ]);
+  });
+  it("data from before the starts were kept: one file is all of it, of several nothing is known", () => {
+    // 7.14 stored the lists and no name: earlier data, one stretch
+    const m = step("sct", { data: P }, [q], "merge");
+    expect(m.files).toEqual([EARLIER, "Q.sct"]);
+    expect(m.parts).toEqual([
+      [EARLIER, 0, 0, 0],
+      ["Q.sct", 4, 0, 0],
+    ]);
+    // one name and no starts: the same, under that name
+    expect(step("sct", { data: P, files: ["P.sct"] }, [q], "merge").parts).toEqual([
+      ["P.sct", 0, 0, 0],
+      ["Q.sct", 4, 0, 0],
+    ]);
+    // several names and no starts: only the new one is known
+    const pq = combineSct(emptySct(), [P, Q]).data;
+    expect(step("sct", { data: pq, files: ["P.sct", "Q.sct"] }, [r], "merge").parts).toEqual([
+      ["R.sct", 6, 0, 0],
+    ]);
+  });
+  it("starts that cannot be gone by are not gone by", () => {
+    const pq = history("sct", [
+      ["P_old.sct", P],
+      ["Q_old.sct", Q],
+    ]);
+    const picked: [string, SctData][] = [q, p];
+    // as kept: each file stands for the entry whose stretch it holds
+    const good = step("sct", pq, picked, "replace");
+    expect([good.taken, good.stands]).toEqual([
+      ["P.sct", "Q.sct"],
+      [0, 1],
+    ]);
+    for (const parts of [
+      [["X.sct", 0, 0, 0]], // a name the list does not have
+      [
+        ["P_old.sct", 0, 0, 0],
+        ["Q_old.sct", 99, 0, 0], // beyond the list
+      ],
+      [
+        ["P_old.sct", 4, 0, 0],
+        ["Q_old.sct", 0, 0, 0], // going back
+      ],
+      [["P_old.sct", 0, 0]], // a start missing
+      [["P_old.sct", 0, 0, 0, 0]], // one too many
+      [["P_old.sct", 0.5, 0, 0]],
+      [["P_old.sct", "0", 0, 0]],
+      [["P_old.sct", -1, 0, 0]],
+      [[7, 0, 0, 0]],
+      ["P_old.sct"],
+      "nonsense",
+      {},
+      [],
+      null,
+      undefined,
+    ]) {
+      // two names: nothing is known, nobody stands for anything, the files are new — as picked
+      const none = step("sct", { ...pq, parts }, picked, "replace");
+      expect([none.taken, none.stands]).toEqual([
+        ["Q.sct", "P.sct"],
+        [-1, -1],
+      ]);
+      // one name: all of the data is its stretch
+      const one = step("sct", { data: P, files: ["P_old.sct"], parts }, picked, "replace");
+      expect([one.taken, one.stands]).toEqual([
+        ["P.sct", "Q.sct"],
+        [0, -1],
+      ]);
+    }
+  });
   it("files the loaded list names are taken in its order, however they are picked", () => {
-    const listed = ["P.sct", "Q.sct", "R.sct"];
-    for (const perm of perms([0, 1, 2]))
-      expect(
-        taken(
-          loaded,
-          listed,
-          perm.map((i) => [p, q, r][i]),
-        ),
-      ).toEqual(listed);
-    // …and whatever the list says, even against what the data shows: it is what was done
-    expect(taken(loaded, ["R.sct", "P.sct", "Q.sct"], [p, q, r])).toEqual([
-      "R.sct",
-      "P.sct",
-      "Q.sct",
-    ]);
+    for (const o of perms([0, 1, 2])) {
+      const t = step(
+        "sct",
+        pqr,
+        o.map((i) => [p, q, r][i]),
+        "replace",
+      );
+      expect(t.taken).toEqual(["P.sct", "Q.sct", "R.sct"]);
+      expect(t.stands).toEqual([-1, -1, -1]);
+      expect(t.data).toEqual(pqr.data);
+    }
+    // …whatever the list says, even against what the starts show: it is what was done
+    expect(
+      step("sct", { ...pqr, files: ["R.sct", "P.sct", "Q.sct"] }, [p, q, r], "replace").taken,
+    ).toEqual(["R.sct", "P.sct", "Q.sct"]);
     // two of the three
-    expect(taken(loaded, listed, [r, p])).toEqual(["P.sct", "R.sct"]);
+    expect(step("sct", pqr, [r, p], "replace").taken).toEqual(["P.sct", "R.sct"]);
   });
-  it("a newer cycle keeps its package's place in the list, whatever it changed", () => {
-    // every fix of P somewhere else, one withdrawn, three new: nothing of it is as loaded
-    const P2: SctData = {
-      ...emptySct(),
-      waypoints: [
-        wp("CF27", 40, 9),
-        wp("CF09", 40.1, 9),
-        wp("SHARE", 40.2, 9),
-        wp("N1", 1, 1),
-        wp("N2", 2, 2),
-        wp("N3", 3, 3),
-      ],
-    };
-    expect(taken(loaded, ["P.sct", "Q.sct", "R.sct"], [r, q, ["P.sct", P2]])).toEqual([
+  it("a newer cycle keeps its package's place by its name, whatever it holds", () => {
+    const other = fixes(wp("N1", 1, 1), wp("N2", 2, 2), wp("N3", 3, 3));
+    expect(step("sct", pqr, [r, q, ["P.sct", other]], "replace").taken).toEqual([
       "P.sct",
       "Q.sct",
       "R.sct",
     ]);
   });
-  it("a file the list does not name follows the ones it names, as picked, when the list has no entry left for it", () => {
-    // P and Q loaded and named; R is new to it (whatever it shares with them)
-    const pq = combineSct(emptySct(), [P, Q]).data;
-    const listed = ["P.sct", "Q.sct"];
-    expect(taken(pq, listed, [r, q, p])).toEqual(["P.sct", "Q.sct", "R.sct"]);
-    // a file whose names are ALL loaded, picked with the newer copy of the one loaded package:
-    // it was never loaded, so it is not put ahead — whatever the newer copy changed
-    const sister: SctData = { ...emptySct(), waypoints: [wp("CF27", 48, 2), wp("PONLY", 48.5, 2)] };
-    const P2: SctData = { ...P, waypoints: P.waypoints.map((w) => ({ ...w, lat: w.lat + 0.3 })) };
-    for (const picked of [
-      [
-        ["S.sct", sister],
-        ["P.sct", P2],
-      ],
-      [
-        ["P.sct", P2],
-        ["S.sct", sister],
-      ],
-    ] as [string, SctData][][])
-      expect(taken(P, ["P.sct"], picked)).toEqual(["P.sct", "S.sct"]);
-    // two new files: as picked
-    const n1: SctData = { ...emptySct(), waypoints: [wp("XNEWW", 44, 0), wp("PONLY", 44.5, 0.5)] };
-    const n2: SctData = { ...emptySct(), waypoints: [wp("XNEWW", 50, 5), wp("CF27", 40, 1)] };
-    expect(
-      taken(
-        P,
-        ["P.sct"],
-        [
-          ["N1.sct", n1],
-          ["N2.sct", n2],
-        ],
-      ),
-    ).toEqual(["N1.sct", "N2.sct"]);
-    expect(
-      taken(
-        P,
-        ["P.sct"],
-        [
-          ["N2.sct", n2],
-          ["N1.sct", n1],
-        ],
-      ),
-    ).toEqual(["N2.sct", "N1.sct"]);
-  });
-  it('"earlier data": the file that IS it takes its place, ahead of the ones loaded after', () => {
-    const pq = combineSct(emptySct(), [P, Q]).data;
-    const listed = [EARLIER, "Q.sct"];
-    expect(taken(pq, listed, [q, p])).toEqual(["P.sct", "Q.sct"]);
-    expect(taken(pq, listed, [p, q])).toEqual(["P.sct", "Q.sct"]);
-    // and a REPLACE in that order is the loaded data again
-    expect(combineSct(emptySct(), [P, Q]).data).toEqual(pq);
-    // its next cycle — every fix moved, so no entry of it is as loaded — as well: it holds the names
-    const P2: SctData = {
-      ...emptySct(),
-      waypoints: P.waypoints.map((w) => ({ ...w, lat: w.lat + 0.3 })),
-    };
-    expect(taken(pq, listed, [q, ["P.sct", P2]])).toEqual(["P.sct", "Q.sct"]);
-    expect(taken(pq, listed, [["P.sct", P2], q])).toEqual(["P.sct", "Q.sct"]);
-    // a list with no names at all is the same case
-    expect(taken(P, [], [q, p])).toEqual(["P.sct", "Q.sct"]);
-    // one entry, one file: a second look-alike is new, and follows
-    const twin: SctData = { ...emptySct(), waypoints: [wp("CF27", 48, 2), wp("PONLY", 48.5, 2)] };
-    expect(taken(P, [EARLIER], [["T.sct", twin], p, q])).toEqual(["P.sct", "T.sct", "Q.sct"]);
-    expect(taken(P, [EARLIER], [p, ["T.sct", twin], q])).toEqual(["P.sct", "T.sct", "Q.sct"]);
-  });
-  it("an entry of the list stands for one file: a second look-alike is new, even where it holds more of a listed file's stretch", () => {
-    const E: SctData = {
-      ...emptySct(),
-      waypoints: [wp("EA", 40, 1), wp("EB", 40, 2), wp("EC", 40, 3)],
-    };
-    const L: SctData = {
-      ...emptySct(),
-      waypoints: [wp("LA", 45, 1), wp("LB", 45, 2), wp("LC", 45, 3), wp("LD", 45, 4)],
-    };
-    const was = combineSct(emptySct(), [E, L]).data;
-    // L's next cycle dropped LB and LC, moved LA and has two new fixes
-    const L2: SctData = {
-      ...emptySct(),
-      waypoints: [wp("LD", 45, 4), wp("LA", 46, 1), wp("NA", 47, 1), wp("NB", 47, 2)],
-    };
-    // a file that was never loaded: every name of it is loaded, three of them from L's stretch
-    const X: SctData = {
-      ...emptySct(),
-      waypoints: [wp("LA", 50, 1), wp("LB", 50, 2), wp("LC", 50, 3)],
-    };
-    const e: [string, SctData] = ["E.sct", E];
-    const l2: [string, SctData] = ["L.sct", L2];
-    const x: [string, SctData] = ["X.sct", X];
-    for (const o of perms([0, 1, 2]))
-      expect(
-        taken(
-          was,
-          [EARLIER, "L.sct"],
-          o.map((i) => [x, l2, e][i]),
-        ),
-      ).toEqual(["E.sct", "L.sct", "X.sct"]);
-    // so LA is where L's next cycle has it, not where X does
-    expect(
-      combineSct(emptySct(), [E, L2, X]).data.waypoints.find((w) => w.name === "LA")?.lat,
-    ).toBe(46);
-  });
-  it("listed files keep the list's order while another file is placed among them from the data", () => {
-    const E: SctData = {
-      ...emptySct(),
-      waypoints: [wp("EA", 40, 1), wp("EB", 40, 2), wp("EC", 40, 3)],
-    };
-    const e: [string, SctData] = ["E.sct", E];
-    // the lists were built E, P, Q — and the list says Q before P: it is what was done
-    const was = combineSct(emptySct(), [E, P, Q]).data;
-    for (const o of perms([0, 1, 2]))
-      expect(
-        taken(
-          was,
-          [EARLIER, "Q.sct", "P.sct"],
-          o.map((i) => [p, q, e][i]),
-        ),
-      ).toEqual(["E.sct", "Q.sct", "P.sct"]);
-    // and E after P where the lists show it there
-    const pe = combineSct(emptySct(), [P, E, Q]).data;
-    for (const o of perms([0, 1, 2]))
-      expect(
-        taken(
-          pe,
-          ["P.sct", "E_old.sct", "Q.sct"],
-          o.map((i) => [p, q, e][i]),
-        ),
-      ).toEqual(["P.sct", "E.sct", "Q.sct"]);
-  });
-  it("what a file lost to one taken before it says nothing about the ones left", () => {
-    // F2 lost two names to F1; F3 lost one to F2 and holds nothing else of its own
-    const F1: SctData = {
-      ...emptySct(),
-      waypoints: [wp("AA", 40, 1), wp("AB", 40, 2), wp("AC", 40, 3)],
-    };
-    const F2: SctData = {
-      ...emptySct(),
-      waypoints: [wp("AA", 50, 1), wp("AB", 50, 2), wp("BB", 45, 2), wp("BA", 45, 1)],
-    };
-    const F3: SctData = { ...emptySct(), waypoints: [wp("BB", 45, 2), wp("BA", 55, 1)] };
-    const was = combineSct(emptySct(), [F1, F2, F3]).data;
-    const picked: [string, SctData][] = [
-      ["1.sct", F1],
-      ["2.sct", F2],
-      ["3.sct", F3],
+  it("a file under another name stands for the entry whose stretch it holds", () => {
+    const old = history("sct", [
+      ["P_2612.sct", P],
+      ["Q_2612.sct", Q],
+      ["R_2612.sct", R],
+    ]);
+    const next: [string, SctData][] = [
+      ["P_2613.sct", P],
+      ["Q_2613.sct", Q],
+      ["R_2613.sct", R],
     ];
     for (const o of perms([0, 1, 2])) {
-      const got = sctTakeOrder(
-        was,
-        ["x.sct", "y.sct", "z.sct"],
-        o.map((i) => ({ name: picked[i][0], data: picked[i][1] })),
-      ).map((i) => picked[o[i]]);
-      expect(got.map(([n]) => n)).toEqual(["1.sct", "2.sct", "3.sct"]);
-      expect(
-        combineSct(
-          emptySct(),
-          got.map(([, d]) => d),
-        ).data,
-      ).toEqual(was);
+      const t = step(
+        "sct",
+        old,
+        o.map((i) => next[i]),
+        "replace",
+      );
+      expect(t.taken).toEqual(["P_2613.sct", "Q_2613.sct", "R_2613.sct"]);
+      expect(t.stands).toEqual([0, 1, 2]);
+      // …and the REPLACE is the loaded data again
+      expect(t.data).toEqual(old.data);
     }
+    // one of them left out: the others at the places of their own entries
+    expect(step("sct", old, [next[2], next[1]], "replace").stands).toEqual([1, 2]);
+    expect(step("sct", old, [next[2], next[0]], "replace").taken).toEqual([
+      "P_2613.sct",
+      "R_2613.sct",
+    ]);
+    // a next cycle that moved every fix: no entry of it is loaded, every name is
+    const t = step("sct", old, [next[2], next[1], ["P_2613.sct", moved(P)]], "replace");
+    expect([t.taken[0], t.stands]).toEqual(["P_2613.sct", [0, 1, 2]]);
   });
-  it("only a file that looks like a loaded package can take such a place: nearly all its names are loaded", () => {
+  it('"earlier data": the picked file that holds it takes its place', () => {
+    // 7.14 had P; 7.15.0 merged Q
+    const m = step("sct", { data: P }, [q], "merge");
+    for (const picked of [
+      [q, p],
+      [p, q],
+    ]) {
+      const t = step("sct", m, picked, "replace");
+      expect([t.taken, t.stands]).toEqual([
+        ["P.sct", "Q.sct"],
+        [0, -1],
+      ]);
+      expect(t.data).toEqual(m.data);
+    }
+    // its next cycle as well
+    expect(step("sct", m, [q, ["P.sct", moved(P)]], "replace").taken).toEqual(["P.sct", "Q.sct"]);
+    // data with no list at all is the same case
+    expect(step("sct", { data: P }, [q, p], "replace").taken).toEqual(["P.sct", "Q.sct"]);
+    expect(step("sct", { data: P, files: [] }, [q, p], "replace").taken).toEqual([
+      "P.sct",
+      "Q.sct",
+    ]);
+    // when it is not picked, nobody takes its place: R holds half of what it brought
+    const t = step("sct", m, [r, q], "replace");
+    expect([t.taken, t.stands]).toEqual([
+      ["Q.sct", "R.sct"],
+      [-1, -1],
+    ]);
+  });
+  it("a MERGE writes the name of a file that stands for an entry beside that entry", () => {
+    // 7.14 had a package of ten fixes; 7.15.0 merged a second one that places ST0 elsewhere
+    const stock = Array.from({ length: 10 }, (_, i) => wp(`ST${i}`, 48, i / 10));
+    const second = fixes(wp("ST0", 44, 0), wp("SECND", 44, 1));
+    const s: [string, SctData] = ["S.sct", second];
+    const m = step("sct", { data: fixes(...stock) }, [s], "merge");
+    expect([m.files, m.parts]).toEqual([
+      [EARLIER, "S.sct"],
+      [
+        [EARLIER, 0, 0, 0],
+        ["S.sct", 10, 0, 0],
+      ],
+    ]);
+    // the first package's next cycle (one fix more), merged on its own or along with the second
+    const f: [string, SctData] = ["F.sct", fixes(...stock, wp("NEWWW", 40, 1))];
+    for (const picked of [[f], [s, f], [f, s]]) {
+      const n = step("sct", m, picked, "merge");
+      expect(n.taken[0]).toBe("F.sct");
+      expect(n.stands[0]).toBe(0);
+      // not at the end: the list stays in the order of the packages
+      expect(n.files).toEqual([EARLIER, "F.sct", "S.sct"]);
+      expect(n.parts.slice(-picked.length)[0]).toEqual(["F.sct", 11, 0, 0]);
+      expect(n.data.waypoints.map((w: any) => w.name).slice(-2)).toEqual(["SECND", "NEWWW"]);
+      // so the refresh by REPLACE takes the first package first, and ST0 stays where it is loaded
+      for (const again of [
+        [s, f],
+        [f, s],
+      ]) {
+        const t = step("sct", n, again, "replace");
+        expect(t.taken).toEqual(["F.sct", "S.sct"]);
+        expect(t.files).toEqual(["F.sct", "S.sct"]);
+        expect([...sctChanged(n.data, t.data).fixes]).toEqual([]);
+        expect(t.data.waypoints.find((w: any) => w.name === "ST0").lat).toBe(48);
+      }
+    }
+    // a file that stands for nothing goes to the end, as before
+    expect(step("sct", m, [["N.sct", fixes(wp("NEWER", 1, 1))]], "merge").files).toEqual([
+      EARLIER,
+      "S.sct",
+      "N.sct",
+    ]);
+    // two packages come back under new names in one MERGE: each beside its own entry
+    const old = history("sct", [
+      ["P_2612.sct", P],
+      ["Q_2612.sct", Q],
+    ]);
+    const both = step(
+      "sct",
+      old,
+      [
+        ["Q_2613.sct", Q],
+        ["P_2613.sct", P],
+      ],
+      "merge",
+    );
+    expect(both.files).toEqual(["P_2612.sct", "P_2613.sct", "Q_2612.sct", "Q_2613.sct"]);
+    expect(both.data).toEqual(old.data);
+  });
+  it("to stand for an entry a file holds nearly all of what it brought, and nearly all of its own names are loaded", () => {
     expect(LOADED_SHARE).toBe(0.9);
     const stock = Array.from({ length: 10 }, (_, i) => wp(`ST${i}`, 48, i / 10));
-    const first: SctData = { ...emptySct(), waypoints: stock };
-    const second: SctData = { ...emptySct(), waypoints: [wp("ST0", 44, 0), wp("SECND", 44, 1)] };
-    const was = combineSct(emptySct(), [first, second]).data;
-    const listed = [EARLIER, "S.sct"];
-    const s2: [string, SctData] = ["S.sct", second];
-    // a new cycle of the first package: nine of its ten names are loaded, one is new
-    const nine: SctData = { ...emptySct(), waypoints: [...stock.slice(0, 9), wp("NEWWW", 40, 1)] };
-    expect(taken(was, listed, [s2, ["F.sct", nine]])).toEqual(["F.sct", "S.sct"]);
-    // eight of ten: a new file that happens to share names — it follows, as picked
-    const eight: SctData = {
-      ...emptySct(),
-      waypoints: [...stock.slice(0, 8), wp("NEWWW", 40, 1), wp("NEWER", 41, 1)],
-    };
-    expect(taken(was, listed, [["F.sct", eight], s2])).toEqual(["S.sct", "F.sct"]);
-    // a file none of whose names is loaded
-    const bare = parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27")] }));
-    expect(taken(was, listed, [["B.sct", bare], s2])).toEqual(["S.sct", "B.sct"]);
-  });
-  it("files come back under other names: the order is the one the loaded lists were built in", () => {
-    const listed = ["P_2612.sct", "Q_2612.sct", "R_2612.sct"];
-    const names = ["P_2613.sct", "Q_2613.sct", "R_2613.sct"];
-    const files = [P, Q, R];
-    for (const perm of perms([0, 1, 2])) {
-      const picked = perm.map((i) => [names[i], files[i]] as [string, SctData]);
-      expect([perm, taken(loaded, listed, picked)]).toEqual([perm, names]);
-    }
-    // one of them kept its name: the list places it, the lists the other two around it
+    const s: [string, SctData] = ["S.sct", fixes(wp("ST0", 44, 0), wp("SECND", 44, 1))];
+    const m = step("sct", { data: fixes(...stock) }, [s], "merge");
+    const first = (d: SctData) => step("sct", m, [s, ["F.sct", d]], "replace").taken[0];
+    // nine of the ten names it brought
+    expect(first(fixes(...stock.slice(0, 9)))).toBe("F.sct");
+    // eight of the ten: a file that happens to share names — new, it follows
+    expect(first(fixes(...stock.slice(0, 8)))).toBe("S.sct");
+    // all ten and one new name: ten of its eleven names are loaded
+    expect(first(fixes(...stock, wp("NEWWW", 40, 1)))).toBe("F.sct");
+    // nine of the ten and one new name: nine tenths both ways, just enough
+    expect(first(fixes(...stock.slice(0, 9), wp("NEWWW", 40, 1)))).toBe("F.sct");
+    // all ten and two new: ten of twelve
+    expect(first(fixes(...stock, wp("NEWWW", 40, 1), wp("NEWER", 41, 1)))).toBe("S.sct");
+    // a neighbour's file that holds the ten and as much again of its own
     expect(
-      taken(
-        loaded,
-        ["P_2612.sct", "Q.sct", "R_2612.sct"],
-        [["R_2613.sct", R], q, ["P_2613.sct", P]],
-      ),
-    ).toEqual(["P_2613.sct", "Q.sct", "R_2613.sct"]);
+      first(fixes(...stock, ...Array.from({ length: 10 }, (_, i) => wp(`OWN${i}`, 30, i)))),
+    ).toBe("S.sct");
+    // a file none of whose names is loaded; a file with nothing in it
+    expect(first(parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27")] })))).toBe("S.sct");
+    expect(first(emptySct())).toBe("S.sct");
   });
-  it("is decided by amount: one entry a new cycle changed does not outweigh a package's stretch", () => {
-    // a first package of 40 fixes, a second that shares 38 of them and adds 3
-    const many = Array.from({ length: 40 }, (_, i) =>
-      wp(`M${String(i).padStart(2, "0")}`, 48, i / 100),
-    );
-    const first: SctData = { ...emptySct(), waypoints: many };
-    const second: SctData = {
-      ...emptySct(),
-      waypoints: [...many.slice(2), wp("S1", 44, 1), wp("S2", 44, 2), wp("S3", 44, 3)],
-    };
-    const was = combineSct(emptySct(), [first, second]).data;
-    // the first one's next cycle dropped its very first fix and moved the second
-    const next: SctData = { ...emptySct(), waypoints: [{ ...many[1], lat: 49 }, ...many.slice(2)] };
+  it("one file for an entry and one entry for a file — the best fit overall", () => {
+    // two copies of one package for the one entry: names say nothing between them, entries do
     for (const picked of [
       [
-        ["B_new.sct", second],
-        ["A_new.sct", next],
+        ["new.sct", moved(P)],
+        ["old.sct", P],
       ],
       [
-        ["A_new.sct", next],
-        ["B_new.sct", second],
+        ["old.sct", P],
+        ["new.sct", moved(P)],
       ],
-    ] as [string, SctData][][])
-      expect(taken(was, ["A_old.sct", "B_old.sct"], picked)).toEqual(["A_new.sct", "B_new.sct"]);
-  });
-  it("a small package loaded first is still first, however much bigger the second; a name both hold tells by its entry", () => {
-    const small: SctData = { ...emptySct(), waypoints: [wp("AAAAA", 48, 2), wp("CF27", 48, 2)] };
-    const big: SctData = {
-      ...emptySct(),
-      waypoints: [
-        wp("AAAAA", 48, 2),
-        wp("CF27", 44, 0),
-        ...Array.from({ length: 300 }, (_, i) =>
-          wp(`B${String(i).padStart(4, "0")}`, 44 + i / 1000, 0),
-        ),
+    ] as [string, SctData][][]) {
+      const t = step("sct", { data: P }, picked, "replace");
+      expect([t.taken, t.stands]).toEqual([
+        ["old.sct", "new.sct"],
+        [0, -1],
+      ]);
+    }
+    // …and two that are the same to the letter: the one picked first
+    expect(
+      step(
+        "sct",
+        { data: P },
+        [
+          ["b.sct", P],
+          ["a.sct", P],
+        ],
+        "replace",
+      ).taken,
+    ).toEqual(["b.sct", "a.sct"]);
+    // a small package loaded first, a big one that holds all its names second: the big one
+    // fits both entries, the small one only the first — each gets its own
+    const small = fixes(wp("SA", 40, 1), wp("SB", 40, 2));
+    const big = fixes(
+      wp("SA", 50, 1),
+      wp("SB", 40, 2),
+      wp("SC", 50, 3),
+      wp("SD", 50, 4),
+      wp("SE", 50, 5),
+    );
+    const old = history("sct", [
+      ["small_old.sct", small],
+      ["big_old.sct", big],
+    ]);
+    for (const picked of [
+      [
+        ["big.sct", big],
+        ["small.sct", small],
       ],
-    };
-    const listed = ["s_old.sct", "b_old.sct"];
-    const sb = combineSct(emptySct(), [small, big]).data;
-    expect(
-      taken(sb, listed, [
-        ["b.sct", big],
-        ["s.sct", small],
-      ]),
-    ).toEqual(["s.sct", "b.sct"]);
-    expect(
-      taken(sb, listed, [
-        ["s.sct", small],
-        ["b.sct", big],
-      ]),
-    ).toEqual(["s.sct", "b.sct"]);
-    const bs = combineSct(emptySct(), [big, small]).data;
-    expect(
-      taken(bs, listed, [
-        ["s.sct", small],
-        ["b.sct", big],
-      ]),
-    ).toEqual(["b.sct", "s.sct"]);
+      [
+        ["small.sct", small],
+        ["big.sct", big],
+      ],
+    ] as [string, SctData][][]) {
+      const t = step("sct", old, picked, "replace");
+      expect([t.taken, t.stands]).toEqual([
+        ["small.sct", "big.sct"],
+        [0, 1],
+      ]);
+      expect(t.data).toEqual(old.data);
+    }
+    // the big one alone takes its own entry, not the earlier one it also holds
+    expect(step("sct", old, [["big.sct", big]], "replace").stands).toEqual([1]);
+    // …also when it holds the small one's entries to the letter (equal fits: the later entry)
+    const whole = fixes(...small.waypoints, wp("SC", 50, 3), wp("SD", 50, 4));
+    const twice = history("sct", [
+      ["small_old.sct", small],
+      ["whole_old.sct", whole],
+    ]);
+    expect(step("sct", twice, [["whole.sct", whole]], "replace").stands).toEqual([1]);
   });
-  it("where one file holds everything another does, either order gives the loaded data", () => {
-    // S was loaded first; P0, loaded last, holds all of it; P1 clashes with both on XONE
-    const S: SctData = { ...emptySct(), waypoints: [wp("XONE", 48, 2), wp("SFIX", 47, 1)] };
-    const P1: SctData = { ...emptySct(), waypoints: [wp("XONE", 44, 0), wp("P1OWN", 44, 1)] };
-    const P0: SctData = {
-      ...emptySct(),
-      waypoints: [wp("XONE", 48, 2), wp("SFIX", 47, 1), wp("P0OWN", 46, 1)],
-    };
-    const was = combineSct(emptySct(), [S, P1, P0]).data;
-    const files: [string, SctData][] = [
-      ["s.sct", S],
-      ["p1.sct", P1],
-      ["p0.sct", P0],
+  it("of two files that hold a stretch to the letter, the one whose own names were all there by then stands for it", () => {
+    // ten fixes, then a package of two; X holds the ten as loaded and one of the two elsewhere:
+    // it fits the first entry as well as that entry's own file does, but for one name of eleven
+    const stock = Array.from({ length: 10 }, (_, i) => wp(`ST${i}`, 48, i / 10));
+    const G = fixes(wp("GA", 45, 1), wp("GB", 45, 2));
+    const old = history("sct", [
+      ["E_old.sct", fixes(...stock)],
+      ["G_old.sct", G],
+    ]);
+    const three: [string, SctData][] = [
+      ["X.sct", fixes(...stock, wp("GA", 50, 1))],
+      ["E.sct", fixes(...stock)],
+      ["G.sct", G],
     ];
-    for (const listed of [["a.sct", "b.sct", "c.sct"], [EARLIER], []])
-      for (const perm of perms([0, 1, 2])) {
-        const picked = perm.map((i) => files[i]);
-        const order = sctTakeOrder(
-          was,
-          listed,
-          picked.map(([name, data]) => ({ name, data })),
-        );
-        const after = combineSct(
-          emptySct(),
-          order.map((i) => picked[i][1]),
-        ).data;
-        const c = sctChanged(was, after);
-        expect([listed, perm, [...c.fixes]]).toEqual([listed, perm, []]);
-      }
+    for (const o of perms([0, 1, 2])) {
+      const t = step(
+        "sct",
+        old,
+        o.map((i) => three[i]),
+        "replace",
+      );
+      expect(t.taken).toEqual(["E.sct", "G.sct", "X.sct"]);
+      expect(t.data).toEqual(old.data);
+    }
   });
-  it("airports and runways are read as well, by name and by entry", () => {
-    const a = parseSectorFile(
-      sctText({ airports: [["LFAA", 48.1, 2.1]], runways: [rwy("LFAA", "09", "27")] }),
+  it("a file stands for one entry only, and a named entry is nobody else's", () => {
+    // twenty fixes, then a package of two. A holds both to the letter and so fits either
+    // entry; B is the second package's next copy (one fix moved). Each gets an entry: A the first.
+    const stock = Array.from({ length: 20 }, (_, i) =>
+      wp(`ST${String(i).padStart(2, "0")}`, 48, i / 10),
     );
-    const b = parseSectorFile(
-      sctText({ airports: [["LFBA", 44.1, 0.1]], runways: [rwy("LFBA", "14", "32")] }),
-    );
-    const listed = ["x.sct", "y.sct"];
-    const pick = (x: SctData, y: SctData) =>
+    const two = fixes(wp("NA", 45, 1), wp("NB", 45, 2));
+    const old = history("sct", [
+      ["F0_old.sct", fixes(...stock)],
+      ["F1_old.sct", two],
+    ]);
+    const A: [string, SctData] = ["A.sct", fixes(...stock, ...two.waypoints)];
+    const B: [string, SctData] = ["B.sct", fixes(wp("NA", 46, 1), wp("NB", 45, 2))];
+    for (const picked of [
+      [A, B],
+      [B, A],
+    ]) {
+      const t = step("sct", old, picked, "replace");
+      expect([t.taken, t.stands]).toEqual([
+        ["A.sct", "B.sct"],
+        [0, 1],
+      ]);
+    }
+    // a copy of a package picked along with the file the list names: the entry is the named file's
+    const t = step("sct", pqr, [["copy.sct", moved(P)], p, q], "replace");
+    expect([t.taken, t.stands]).toEqual([
+      ["P.sct", "Q.sct", "copy.sct"],
+      [-1, -1, -1],
+    ]);
+    // more look-alikes than anyone picks (the fits are then taken best first, one by one):
+    // thirteen copies for the one entry, the last of them the loaded one to the letter
+    const copies = Array.from({ length: 13 }, (_, i): [string, SctData] => [
+      `c${i}.sct`,
+      i === 12 ? P : moved(P),
+    ]);
+    const many = step("sct", { data: P }, copies, "replace");
+    expect(many.taken).toEqual(["c12.sct", ...copies.slice(0, 12).map(([n]) => n)]);
+    expect(many.stands).toEqual([0, ...copies.slice(0, 12).map(() => -1)]);
+  });
+  it("named files and files that stand for an entry: each at the place of its entry", () => {
+    const E = fixes(wp("EA", 40, 1), wp("EB", 40, 2), wp("EC", 40, 3));
+    const e: [string, SctData] = ["E.sct", E];
+    // the lists were built E, P, Q — and the list says Q before P: it is what was done
+    const epq = history("sct", [["E_old.sct", E], p, q]);
+    for (const o of perms([0, 1, 2]))
+      expect(
+        step(
+          "sct",
+          { ...epq, files: ["E_old.sct", "Q.sct", "P.sct"] },
+          o.map((i) => [p, q, e][i]),
+          "replace",
+        ).taken,
+      ).toEqual(["E.sct", "Q.sct", "P.sct"]);
+    // and E after P where it was loaded there
+    const peq = history("sct", [p, ["E_old.sct", E], q]);
+    for (const o of perms([0, 1, 2]))
+      expect(
+        step(
+          "sct",
+          peq,
+          o.map((i) => [p, q, e][i]),
+          "replace",
+        ).taken,
+      ).toEqual(["P.sct", "E.sct", "Q.sct"]);
+  });
+  it("a file that was never loaded does not take the place of a loaded one that is left out", () => {
+    const E = fixes(wp("EA", 40, 1), wp("EB", 40, 2), wp("EC", 40, 3));
+    const L = fixes(wp("LA", 45, 1), wp("LB", 45, 2), wp("LC", 45, 3), wp("LD", 45, 4));
+    const el = history("sct", [
+      ["E.sct", E],
+      ["L.sct", L],
+    ]);
+    // every name of N is loaded, three of them L's — but it holds one of the three E brought
+    const N = fixes(wp("EA", 40, 1), wp("LA", 50, 1), wp("LB", 51, 2), wp("LC", 52, 3));
+    for (const picked of [
       [
-        ["1.sct", x],
-        ["2.sct", y],
-      ] as [string, SctData][];
-    expect(taken(combineSct(emptySct(), [a, b]).data, listed, pick(b, a))).toEqual([
-      "2.sct",
-      "1.sct",
-    ]);
-    expect(taken(combineSct(emptySct(), [b, a]).data, listed, pick(b, a))).toEqual([
-      "1.sct",
-      "2.sct",
-    ]);
-    // airports alone; one airport name at two places (the loaded entry is the first file's)
-    const a2 = parseSectorFile(sctText({ airports: [["LFAA", 48.1, 2.1]] }));
-    const b2 = parseSectorFile(sctText({ airports: [["LFAA", 44.9, 0.9]] }));
-    expect(taken(combineSct(emptySct(), [a2, b2]).data, listed, pick(b2, a2))).toEqual([
-      "2.sct",
-      "1.sct",
-    ]);
-    expect(taken(combineSct(emptySct(), [b2, a2]).data, listed, pick(b2, a2))).toEqual([
-      "1.sct",
-      "2.sct",
-    ]);
-    // two files that differ in one runway's details only
-    const r1 = parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27")] }));
-    const r2 = parseSectorFile(sctText({ runways: [rwy("LFAA", "09", "27", 48.3, 2.4)] }));
-    expect(taken(combineSct(emptySct(), [r1, r2]).data, listed, pick(r2, r1))).toEqual([
-      "2.sct",
-      "1.sct",
-    ]);
-    expect(taken(combineSct(emptySct(), [r2, r1]).data, listed, pick(r2, r1))).toEqual([
-      "1.sct",
-      "2.sct",
-    ]);
+        ["N.sct", N],
+        ["L.sct", L],
+      ],
+      [
+        ["L.sct", L],
+        ["N.sct", N],
+      ],
+    ] as [string, SctData][][]) {
+      const t = step("sct", el, picked, "replace");
+      expect([t.taken, t.stands]).toEqual([
+        ["L.sct", "N.sct"],
+        [-1, -1],
+      ]);
+      expect(t.data.waypoints.find((w: any) => w.name === "LA").lat).toBe(45);
+    }
+    // M holds all E brought and its five names are all loaded — two of them only since L:
+    // E's own file had every name of its own in the lists by the end of E's stretch
+    const M = fixes(...E.waypoints, wp("LA", 50, 1), wp("LB", 51, 2));
+    for (const picked of [
+      [
+        ["M.sct", M],
+        ["L.sct", L],
+      ],
+      [
+        ["L.sct", L],
+        ["M.sct", M],
+      ],
+    ] as [string, SctData][][]) {
+      const t = step("sct", el, picked, "replace");
+      expect([t.taken, t.stands]).toEqual([
+        ["L.sct", "M.sct"],
+        [-1, -1],
+      ]);
+      expect(t.data.waypoints.find((w: any) => w.name === "LA").lat).toBe(45);
+    }
+    // E as earlier data, L's next cycle (two fixes dropped, one moved, two new) by its name,
+    // and X, never loaded, that holds three of L's names: E, L, X whatever the pick order
+    const m = step("sct", { data: E }, [["L.sct", L]], "merge");
+    const L2 = fixes(wp("LD", 45, 4), wp("LA", 46, 1), wp("NA", 47, 1), wp("NB", 47, 2));
+    const X = fixes(wp("LA", 50, 1), wp("LB", 50, 2), wp("LC", 50, 3));
+    const three: [string, SctData][] = [
+      ["X.sct", X],
+      ["L.sct", L2],
+      ["E.sct", E],
+    ];
+    for (const o of perms([0, 1, 2])) {
+      const t = step(
+        "sct",
+        m,
+        o.map((i) => three[i]),
+        "replace",
+      );
+      expect(t.taken).toEqual(["E.sct", "L.sct", "X.sct"]);
+      expect(t.data.waypoints.find((w: any) => w.name === "LA").lat).toBe(46);
+    }
   });
-  it("one file, no file, nothing loaded", () => {
-    expect(taken(loaded, [EARLIER], [q])).toEqual(["Q.sct"]);
-    expect(sctTakeOrder(loaded, [EARLIER], [])).toEqual([]);
-    expect(taken(emptySct(), [], [q, p])).toEqual(["Q.sct", "P.sct"]);
+  it("airports and runways are names too; entries decide between files that hold the same names", () => {
+    const sctOf = (o: Parameters<typeof sctText>[0]) => parseSectorFile(sctText(o));
+    const pairs: [SctData, SctData][] = [
+      [
+        sctOf({
+          airports: [
+            ["LFAA", 48, 2],
+            ["LFAB", 48.6, 2.6],
+          ],
+        }),
+        sctOf({
+          airports: [
+            ["LFAA", 44, 0],
+            ["LFAC", 44.1, 0.1],
+          ],
+        }),
+      ],
+      [
+        sctOf({ runways: [rwy("LFAA", "09", "27"), rwy("LFAB", "04", "22")] }),
+        sctOf({ runways: [rwy("LFAA", "09", "27", 48.3, 2.4), rwy("LFAC", "01", "19")] }),
+      ],
+      // the same one runway with other details: the second brought nothing, the first is known by its entry
+      [
+        sctOf({ runways: [rwy("LFAA", "09", "27")] }),
+        sctOf({ runways: [rwy("LFAA", "09", "27", 48.3, 2.4)] }),
+      ],
+    ];
+    for (const [one, two] of pairs) {
+      expect(one.airports.length + one.runways.length).toBeGreaterThan(0);
+      expect(two.airports.length + two.runways.length).toBeGreaterThan(0);
+      for (const [x, y] of [
+        [one, two],
+        [two, one],
+      ]) {
+        const old = history("sct", [
+          ["x_old.sct", x],
+          ["y_old.sct", y],
+        ]);
+        for (const picked of [
+          [
+            ["y.sct", y],
+            ["x.sct", x],
+          ],
+          [
+            ["x.sct", x],
+            ["y.sct", y],
+          ],
+        ] as [string, SctData][][]) {
+          const t = step("sct", old, picked, "replace");
+          expect(t.taken).toEqual(["x.sct", "y.sct"]);
+          expect(t.data).toEqual(old.data);
+        }
+      }
+    }
+  });
+  it("one file, no file, nothing loaded, one name twice", () => {
+    expect(step("sct", pqr, [q], "replace").taken).toEqual(["Q.sct"]);
+    expect(sctTake(pqr.data, pqr.files, pqr.parts, [])).toEqual({ order: [], stands: [] });
+    // nothing loaded: as picked
+    expect(step("sct", null, [q, p], "replace").taken).toEqual(["Q.sct", "P.sct"]);
+    // two picked files of one loaded name: both at its place, as picked
+    expect(
+      sctTake(pqr.data, pqr.files, pqr.parts, [
+        { name: "R.sct", data: R },
+        { name: "P.sct", data: moved(P) },
+        { name: "P.sct", data: P },
+      ]),
+    ).toEqual({ order: [1, 2, 0], stands: [-1, -1, -1] });
+    // odd entries in the lists do not break it
+    const odd = { ...emptySct(), waypoints: [null, { name: null }, wp("CF27", 48, 2)] as any[] };
+    expect(() => sctTake(odd, undefined, undefined, [{ name: "x.sct", data: odd }])).not.toThrow();
   });
 
   describe("ESE files", () => {
-    const takenEse = (was: EseData, listed: string[], picked: [string, EseData][]) =>
-      eseTakeOrder(
-        was,
-        listed,
-        picked.map(([name, data]) => ({ name, data })),
-      ).map((i) => picked[i][0]);
-    const ab = combineEse(emptyEse(), [A_ESE(), B_ESE()]).data;
-    const a: [string, EseData] = ["A.ese", A_ESE()];
-    const b: [string, EseData] = ["B.ese", B_ESE()];
-    it("by the list; by the loaded lists under other names and for earlier data", () => {
-      expect(takenEse(ab, ["A.ese", "B.ese"], [b, a])).toEqual(["A.ese", "B.ese"]);
-      expect(takenEse(ab, ["B.ese", "A.ese"], [a, b])).toEqual(["B.ese", "A.ese"]);
-      expect(takenEse(ab, [EARLIER, "B.ese"], [b, a])).toEqual(["A.ese", "B.ese"]);
-      expect(takenEse(ab, ["a_old.ese", "b_old.ese"], [b, a])).toEqual(["A.ese", "B.ese"]);
-      const ba = combineEse(emptyEse(), [B_ESE(), A_ESE()]).data;
-      expect(takenEse(ba, ["a_old.ese", "b_old.ese"], [a, b])).toEqual(["B.ese", "A.ese"]);
+    const FIXES = [
+      "ALPHA",
+      "BRAVO",
+      "CHARL",
+      "DELTA",
+      "ECHOO",
+      "FRANK",
+      "GOLFF",
+      "HOTEL",
+      "INDIA",
+      "JULIE",
+    ];
+    const eseOf = (o: Parameters<typeof eseText>[0]) => parseESE(eseText(o)) as EseData;
+    it("by the list; under other names; as earlier data", () => {
+      const ab = history("ese", [a, b]);
+      expect(step("ese", ab, [b, a], "replace").taken).toEqual(["A.ese", "B.ese"]);
+      for (const [x, y] of [
+        [a, b],
+        [b, a],
+      ]) {
+        const old = history("ese", [
+          ["x_old.ese", x[1]],
+          ["y_old.ese", y[1]],
+        ]);
+        for (const picked of [
+          [y, x],
+          [x, y],
+        ]) {
+          const t = step("ese", old, picked, "replace");
+          expect([t.taken, t.stands]).toEqual([
+            [x[0], y[0]],
+            [0, 1],
+          ]);
+          expect(t.data).toEqual(old.data);
+        }
+      }
+      const m = step("ese", { data: A_ESE() }, [b], "merge");
+      expect(m.files).toEqual([EARLIER, "B.ese"]);
+      expect(step("ese", m, [b, a], "replace").taken).toEqual(["A.ese", "B.ese"]);
     });
-    it("a next cycle with revised STARs and a renamed position keeps its place", () => {
-      const A2 = parseESE(
-        eseText({
-          positions: [
-            position("LFAA_TWR", "118.100"),
-            "LFFF_CTR:Paris Control:128.100:XX:X:LFXX:CTR:-:-:0000:0000",
-          ],
-          stars: [
-            star("LFAA", "09", "ALPHA1A", "ALPHA BRAVO 20LOC DELTA"),
-            star("LFAA", "27", "ALPHA1B", "ALPHA BRAVO DELTA"),
-          ],
-          airspace: [sector("LFFF", "A", [48, 2, 49, 3]), sector("LFEE", "E", [48, 4, 49, 5])],
-          gates: [gate("LFAA", "A1", 48.1, 2.1), gate("LFAA", "A2", 48.1, 2.101)],
-        }),
-      ) as EseData;
-      const a2: [string, EseData] = ["A.ese", A2];
-      expect(takenEse(ab, ["A.ese", "B.ese"], [b, a2])).toEqual(["A.ese", "B.ese"]);
-      expect(takenEse(ab, [EARLIER, "B.ese"], [b, a2])).toEqual(["A.ese", "B.ese"]);
-      expect(takenEse(ab, ["a_old.ese", "b_old.ese"], [b, ["A_new.ese", A2]])).toEqual([
-        "A_new.ese",
-        "B.ese",
+    it("what a next cycle keeps: a STAR without its validity number, a position by its callsign", () => {
+      const base = eseOf({
+        positions: FIXES.map((_, i) => position(`LF${i}A_TWR`, "118.100")),
+        stars: FIXES.map((f) => star("LFAA", "09", `${f}1A`, `${f} LOCAL`)),
+      });
+      // every STAR renumbered, every position on a new frequency: by the keys of the merge
+      // (STAR name, callsign and frequency) nothing of this file is loaded
+      const next = eseOf({
+        positions: FIXES.map((_, i) => position(`LF${i}A_TWR`, "118.105")),
+        stars: FIXES.map((f) => star("LFAA", "09", `${f}2A`, `${f} LOCAL`)),
+      });
+      expect([base.positions.length, base.stars.length]).toEqual([10, 10]);
+      expect([next.positions.length, next.stars.length]).toEqual([10, 10]);
+      expect(combineEse(base, [next]).stats.positions.already).toBe(0);
+      expect(combineEse(base, [next]).stats.stars.already).toBe(0);
+      const o: [string, EseData] = [
+        "O.ese",
+        eseOf({ positions: [position("LFZZ_TWR", "120.100")] }),
+      ];
+      const m = step("ese", { data: base }, [o], "merge");
+      const t = step("ese", m, [o, ["N.ese", next]], "replace");
+      expect([t.taken, t.stands]).toEqual([
+        ["N.ese", "O.ese"],
+        [0, -1],
       ]);
-      // only A loaded: B is new and follows, whichever way round they are picked
-      expect(takenEse(A_ESE(), ["A.ese"], [b, a2])).toEqual(["A.ese", "B.ese"]);
-      expect(takenEse(A_ESE(), ["A.ese"], [a2, b])).toEqual(["A.ese", "B.ese"]);
+      // the names of the real packages: a transition and a STAR, each with its number
+      const composite = (n: string) =>
+        eseOf({ stars: FIXES.map((f) => star("LFPG", "09L", `${f}9ExLORNI${n}`, `${f} LORNI`)) });
+      expect(composite("1E").stars.length).toBe(10);
+      expect(
+        step("ese", { data: composite("1E") }, [o, ["N.ese", composite("2E")]], "replace").stands,
+      ).toEqual([0, -1]);
+      // another STAR at the same airport is another name
+      const other = eseOf({
+        stars: FIXES.map((f) => star("LFPG", "09L", `${f}9ExOKIPA1E`, `${f} OKIPA`)),
+      });
+      expect(other.stars.length).toBe(10);
+      expect(
+        step("ese", { data: composite("1E") }, [o, ["N.ese", other]], "replace").stands,
+      ).toEqual([-1, -1]);
+      // …and so is the same STAR to another runway or airport
+      const elsewhere = eseOf({
+        stars: FIXES.map((f) => star("LFPG", "27R", `${f}9ExLORNI1E`, `${f} LORNI`)),
+      });
+      expect(
+        step("ese", { data: composite("1E") }, [["N.ese", elsewhere]], "replace").stands,
+      ).toEqual([-1]);
     });
-    it("the share goes by position keys and STAR names together; entries decide where names tie", () => {
-      // same position key and STAR names in both files, other details: the loaded entries are the first file's
-      const one = parseESE(
-        eseText({
-          positions: [position("LFFF_CTR", "128.100")],
-          stars: [star("LFAA", "09", "ALPHA1A", "ALPHA BRAVO")],
-        }),
-      ) as EseData;
-      const two = parseESE(
-        eseText({
-          positions: ["LFFF_CTR:Paris Control:128.100:XX:X:LFXX:CTR:-:-:0000:0000"],
-          stars: [star("LFAA", "09", "ALPHA1A", "ALPHA CHARL")],
-        }),
-      ) as EseData;
-      const listed = ["x.ese", "y.ese"];
-      const f1: [string, EseData] = ["1.ese", one];
-      const f2: [string, EseData] = ["2.ese", two];
-      expect(takenEse(combineEse(emptyEse(), [one, two]).data, listed, [f2, f1])).toEqual([
-        "1.ese",
-        "2.ese",
-      ]);
-      expect(takenEse(combineEse(emptyEse(), [two, one]).data, listed, [f1, f2])).toEqual([
-        "2.ese",
-        "1.ese",
-      ]);
-      // a file with most STAR names loaded but few of its positions is not a loaded package, nor the reverse
-      const base = parseESE(
-        eseText({
-          positions: Array.from({ length: 10 }, (_, i) => position(`LF${i}A_TWR`, "118.100")),
-          stars: Array.from({ length: 10 }, (_, i) =>
-            star("LFAA", "09", `ALPHA${i}A`, "ALPHA BRAVO"),
-          ),
-        }),
-      ) as EseData;
-      const starsOnly = parseESE(
-        eseText({
-          positions: Array.from({ length: 10 }, (_, i) => position(`LX${i}B_TWR`, "119.100")),
-          stars: Array.from({ length: 10 }, (_, i) =>
-            star("LFAA", "09", `ALPHA${i}A`, "ALPHA BRAVO"),
-          ),
-        }),
-      ) as EseData;
-      const posOnly = parseESE(
-        eseText({
-          positions: Array.from({ length: 10 }, (_, i) => position(`LF${i}A_TWR`, "118.100")),
-          stars: Array.from({ length: 10 }, (_, i) =>
-            star("LFBB", "14", `BRAVO${i}B`, "ALPHA BRAVO"),
-          ),
-        }),
-      ) as EseData;
-      const other = parseESE(eseText({ positions: [position("LFZZ_TWR", "120.100")] })) as EseData;
+    it("positions and STARs count together", () => {
+      const base = eseOf({
+        positions: FIXES.map((_, i) => position(`LF${i}A_TWR`, "118.100")),
+        stars: FIXES.map((f) => star("LFAA", "09", `${f}1A`, `${f} LOCAL`)),
+      });
+      // the STARs of the loaded package with other positions, and the reverse: half of each
+      const starsOnly = eseOf({
+        positions: FIXES.map((_, i) => position(`LX${i}B_TWR`, "119.100")),
+        stars: FIXES.map((f) => star("LFAA", "09", `${f}1A`, `${f} LOCAL`)),
+      });
+      const posOnly = eseOf({
+        positions: FIXES.map((_, i) => position(`LF${i}A_TWR`, "118.100")),
+        stars: FIXES.map((f) => star("LFBB", "14", `${f}1B`, `${f} LOCAL`)),
+      });
       for (const f of [base, starsOnly, posOnly])
         expect([f.positions.length, f.stars.length]).toEqual([10, 10]);
-      const was = combineEse(emptyEse(), [base, other]).data;
-      const o: [string, EseData] = ["O.ese", other];
+      const o: [string, EseData] = [
+        "O.ese",
+        eseOf({ positions: [position("LFZZ_TWR", "120.100")] }),
+      ];
+      const m = step("ese", { data: base }, [o], "merge");
       for (const half of [starsOnly, posOnly])
-        expect(takenEse(was, [EARLIER, "O.ese"], [["H.ese", half], o])).toEqual(["O.ese", "H.ese"]);
-      expect(takenEse(was, [EARLIER, "O.ese"], [["H.ese", clone(base)], o])).toEqual([
+        expect(step("ese", m, [["H.ese", half], o], "replace").taken).toEqual(["O.ese", "H.ese"]);
+      expect(step("ese", m, [["H.ese", clone(base)], o], "replace").taken).toEqual([
         "H.ese",
         "O.ese",
       ]);
     });
-    it("a file of sectors and COPX only has no names to be judged by: its lines decide", () => {
-      const lines = parseESE(
-        eseText({ airspace: [copx("ZULU", "LFFF·A·000·195", "LFEE·E·000·195", "FL110")] }),
-      ) as EseData;
+    it("entries decide between files that hold the same names", () => {
+      // the same callsign and STAR in both files, with other details
+      const one = eseOf({
+        positions: [position("LFFF_CTR", "128.100")],
+        stars: [star("LFAA", "09", "ALPHA1A", "ALPHA BRAVO")],
+      });
+      const two = eseOf({
+        positions: ["LFFF_CTR:Paris Control:128.100:XX:X:LFXX:CTR:-:-:0000:0000"],
+        stars: [star("LFAA", "09", "ALPHA1A", "ALPHA CHARL")],
+      });
+      expect([
+        one.positions.length,
+        one.stars.length,
+        two.positions.length,
+        two.stars.length,
+      ]).toEqual([1, 1, 1, 1]);
+      for (const [x, y] of [
+        [one, two],
+        [two, one],
+      ]) {
+        const old = history("ese", [
+          ["x_old.ese", x],
+          ["y_old.ese", y],
+        ]);
+        for (const picked of [
+          [
+            ["y.ese", y],
+            ["x.ese", x],
+          ],
+          [
+            ["x.ese", x],
+            ["y.ese", y],
+          ],
+        ] as [string, EseData][][]) {
+          const t = step("ese", old, picked, "replace");
+          expect(t.taken).toEqual(["x.ese", "y.ese"]);
+          expect(t.data).toEqual(old.data);
+        }
+      }
+    });
+    it("a file of sectors and COPX only has no name to be known by: it is new, and follows", () => {
+      const lines = eseOf({
+        airspace: [copx("ZULU", "LFFF·A·000·195", "LFEE·E·000·195", "FL110")],
+      });
+      const outlines = eseOf({ airspace: [sector("LFZZ", "Z", [40, 0, 41, 1])] });
       expect(lines.positions.length + lines.stars.length).toBe(0);
-      const l: [string, EseData] = ["L.ese", lines];
-      const listed = ["x.ese", "y.ese"];
-      expect(takenEse(combineEse(emptyEse(), [lines, A_ESE()]).data, listed, [a, l])).toEqual([
-        "L.ese",
-        "A.ese",
+      expect(lines.copx.length).toBe(1);
+      expect([outlines.positions.length, outlines.stars.length, outlines.copx.length]).toEqual([
+        0, 0, 0,
       ]);
-      expect(takenEse(combineEse(emptyEse(), [A_ESE(), lines]).data, listed, [l, a])).toEqual([
-        "A.ese",
-        "L.ese",
+      expect(Object.keys(outlines.firBounds)).toEqual(["LFZZ"]);
+      // 7.14 had A; 7.15.0 merged B: the two unchanged and such a file, in any order
+      const m = step("ese", { data: A_ESE() }, [b], "merge");
+      for (const extra of [lines, outlines]) {
+        const three: [string, EseData][] = [["EVENT.ese", extra], b, a];
+        for (const o of perms([0, 1, 2])) {
+          const t = step(
+            "ese",
+            m,
+            o.map((i) => three[i]),
+            "replace",
+          );
+          expect(t.taken).toEqual(["A.ese", "B.ese", "EVENT.ese"]);
+          expect([...eseChanged(m.data, t.data).positions]).toEqual([]);
+        }
+      }
+      // loaded first under another name, it is still new: it has nothing another file could take from it
+      const old = history("ese", [
+        ["x_old.ese", lines],
+        ["y_old.ese", A_ESE()],
       ]);
+      expect(step("ese", old, [["L.ese", lines], a], "replace").taken).toEqual(["A.ese", "L.ese"]);
     });
   });
 
-  it("with the files that were loaded, whatever the list knows of them, a REPLACE is the loaded data again (seeded)", () => {
-    let seed = 2613;
-    const rnd = (n: number) => {
+  it("with the files that were loaded, under any names and picked in any order, a REPLACE is the loaded data again (seeded)", () => {
+    let seed = 20261212;
+    const rnd = () => {
       seed = (seed + 0x6d2b79f5) | 0;
       let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
       t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) % n;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     };
-    let runs = 0;
-    let exact = 0;
-    for (let t = 0; t < 150; t++) {
-      // each package: some names of a common stock (at its own places or shared ones) and maybe some of its own
-      const pack = (tag: string, at: number): SctData => ({
-        ...emptySct(),
-        waypoints: [
-          ...Array.from({ length: 10 }, (_, i) => i)
-            .filter(() => rnd(2))
-            .map((i) => wp(`S${i}`, rnd(3) ? at + i / 100 : 30 + i, rnd(2))),
-          ...Array.from({ length: rnd(4) }, (_, i) => wp(`${tag}${i}`, at, i)),
-        ],
-      });
-      const n = 2 + rnd(3);
-      const files = Array.from({ length: n }, (_, i) => pack("WXYZ"[i], 40 + 3 * i)).filter(
-        (f) => f.waypoints.length,
+    const int = (n: number) => Math.floor(rnd() * n);
+    const some = <T>(l: T[], share: number) => l.filter(() => rnd() < share);
+    const shuffled = <T>(l: T[]) =>
+      l
+        .map((x) => [rnd(), x] as [number, T])
+        .sort((x, y) => x[0] - y[0])
+        .map(([, x]) => x);
+    const sctFile = (): SctData => ({
+      // names from a common stock, each at one of three places
+      waypoints: some(
+        Array.from({ length: 24 }, (_, i) => i),
+        0.4,
+      ).map((i) => wp(`N${i}`, 40 + int(3), i)),
+      airports: some([0, 1, 2, 3, 4], 0.4).map((i) => ({
+        name: `LFA${i}`,
+        lat: 40 + int(2),
+        lon: i,
+        type: "AIRPORT",
+      })),
+      runways: some([0, 1, 2, 3], 0.4).map((i) => ({
+        airport: `LFA${i}`,
+        ident1: "09",
+        ident2: "27",
+        hdg1: 90 + int(2),
+      })),
+    });
+    const eseFile = (): EseData => ({
+      ...emptyEse(),
+      positions: some(
+        Array.from({ length: 10 }, (_, i) => i),
+        0.4,
+      ).map((i) => ({
+        callsign: `LF${i}_CTR`,
+        name: `name ${int(2)}`,
+        freq: `12${int(2)}.000`,
+        type: "CTR",
+      })),
+      stars: some(
+        Array.from({ length: 10 }, (_, i) => i),
+        0.4,
+      ).map((i) => ({
+        airport: "LFAA",
+        runway: "09",
+        name: `STAR${String.fromCharCode(65 + i)}${1 + int(2)}A`,
+        waypoints: ["A", `B${int(2)}`],
+        iaf: "A",
+      })),
+      gates: some([0, 1, 2], 0.5).map((i) => ({ icao: "LFAA", label: `G${i}`, lat: 48, lon: i })),
+    });
+    let checked = 0;
+    let stoodIn = 0;
+    for (let n = 0; n < 3000; n++) {
+      const kind: Kind = n % 2 ? "ese" : "sct";
+      const count = 2 + int(3);
+      const files: [string, any][] = Array.from({ length: count }, (_, i) => [
+        `f${i}_old.${kind}`,
+        kind === "sct" ? sctFile() : eseFile(),
+      ]);
+      if (files.some(([, d]) => !KINDS[kind].lens(d).some((l: number) => l))) continue;
+      // loaded: as 7.14 left the first one (no name), or by a REPLACE of the first one or two;
+      // the others merged one at a time or two together
+      let was: Kept;
+      let at: number;
+      if (rnd() < 0.3) {
+        was = { data: files[0][1] };
+        at = 1;
+      } else {
+        at = 1 + int(Math.min(2, count));
+        was = step(kind, null, files.slice(0, at), "replace");
+      }
+      // (a file merged as the next copy of a loaded one takes that one's place from then on —
+      // the test above — so the refresh is then NOT the loaded data again: left out here)
+      let copies = false;
+      while (at < count) {
+        const size = 1 + int(Math.min(2, count - at));
+        const m = step(kind, was, files.slice(at, at + size), "merge");
+        if (m.stands.some((e) => e >= 0)) copies = true;
+        was = m;
+        at += size;
+      }
+      if (copies) continue;
+      // picked again, each under its name or another, in any order
+      const picked = shuffled(
+        files.map(([name, d]): [string, any] => [rnd() < 0.5 ? name : `new_${name}`, d]),
       );
-      if (files.length < 2) continue;
-      const names = files.map((_, i) => `F${i}.sct`);
-      const was = combineSct(emptySct(), files).data;
-      const lists = [
-        names, // the list names them all
-        names.map((x) => `old_${x}`), // every one under another name
-        [EARLIER, ...names.slice(1)], // the first one is earlier data
-        names.map((x, i) => (i % 2 ? x : `old_${x}`)), // some renamed
-      ];
-      const ids = files.map((_, i) => i);
-      for (const listed of lists)
-        for (const perm of perms(ids)) {
-          const picked = perm.map((i) => ({ name: names[i], data: files[i] }));
-          const order = sctTakeOrder(was, listed, picked);
-          expect([...order].sort()).toEqual(ids);
-          const after = combineSct(
-            emptySct(),
-            order.map((i) => picked[i].data),
-          ).data;
-          const c = sctChanged(was, after);
-          expect([t, listed, perm, [...c.fixes]]).toEqual([t, listed, perm, []]);
-          if (JSON.stringify(order.map((i) => picked[i].name)) === JSON.stringify(names)) exact++;
-          runs++;
-        }
+      const t = step(kind, was, picked, "replace");
+      expect(t.data).toEqual(was.data);
+      checked++;
+      if (t.stands.some((e) => e >= 0)) stoodIn++;
     }
-    expect(runs).toBeGreaterThan(2000);
-    // and mostly in the very order they were loaded in (not where one file holds all another does)
-    expect(exact / runs).toBeGreaterThan(0.6);
+    expect(checked).toBeGreaterThan(1500);
+    expect(stoodIn).toBeGreaterThan(700);
   });
 });
 
@@ -2142,6 +2510,78 @@ describe("helpers", () => {
     expect(fileList("nonsense", ["b.sct"], true)).toEqual([EARLIER, "b.sct"]);
     expect(fileList([EARLIER, "b.sct"], ["c.sct"], true)).toEqual([EARLIER, "b.sct", "c.sct"]);
   });
+  it("fileList: a merged file that stands for an entry is named beside it", () => {
+    const was = [EARLIER, "b.sct", "c.sct"];
+    expect(fileList(was, ["a.sct"], true, [0])).toEqual([EARLIER, "a.sct", "b.sct", "c.sct"]);
+    expect(fileList(was, ["a.sct"], true, [1])).toEqual([EARLIER, "b.sct", "a.sct", "c.sct"]);
+    expect(fileList(was, ["a.sct"], true, [2])).toEqual([EARLIER, "b.sct", "c.sct", "a.sct"]);
+    // several: each beside its own entry, two for one entry in the order taken, the others at the end
+    expect(fileList(was, ["x.sct", "y.sct", "z.sct", "n.sct"], true, [1, 0, 1, -1])).toEqual([
+      EARLIER,
+      "y.sct",
+      "b.sct",
+      "x.sct",
+      "z.sct",
+      "c.sct",
+      "n.sct",
+    ]);
+    // a name the list has stays where it is, whatever it stands for; no entry of that number: the end
+    expect(fileList(was, ["c.sct"], true, [0])).toEqual(was);
+    expect(fileList(was, ["a.sct", "a.sct"], true, [0, 1])).toEqual([
+      EARLIER,
+      "a.sct",
+      "b.sct",
+      "c.sct",
+    ]);
+    expect(fileList(was, ["a.sct"], true, [7])).toEqual([...was, "a.sct"]);
+    expect(fileList(was, ["a.sct"], true, [NaN])).toEqual([...was, "a.sct"]);
+    // with no names kept, the one entry is earlier data
+    expect(fileList(undefined, ["a.sct"], true, [0])).toEqual([EARLIER, "a.sct"]);
+    // a REPLACE starts the list, whatever stood
+    expect(fileList(was, ["a.sct", "a.sct", "b.sct"], false, [0, 0, 1])).toEqual([
+      "a.sct",
+      "b.sct",
+    ]);
+  });
+  it("loadedList: the names as kept, once each; none is earlier data", () => {
+    expect(loadedList(["a.sct", "b.sct"])).toEqual(["a.sct", "b.sct"]);
+    // (the entry numbers of sctTake and fileList are places in this list)
+    expect(loadedList(["a.sct", "b.sct", "a.sct", "", 7, null])).toEqual(["a.sct", "b.sct"]);
+    for (const none of [undefined, null, [], "a.sct", {}, [""], [0]])
+      expect(loadedList(none)).toEqual([EARLIER]);
+  });
+  it("partList: the starts kept so far, then those of the files taken", () => {
+    const from = [
+      [4, 1, 0],
+      [6, 1, 2],
+    ];
+    const add = ["b.sct", "c.sct"];
+    const mine = [
+      ["b.sct", 4, 1, 0],
+      ["c.sct", 6, 1, 2],
+    ];
+    const kept = [["a.sct", 0, 0, 0]];
+    expect(partList(kept, ["a.sct"], [4, 1, 0], add, from, true)).toEqual([...kept, ...mine]);
+    // a REPLACE starts afresh
+    expect(partList(kept, ["a.sct"], [4, 1, 0], add, from, false)).toEqual(mine);
+    // nothing kept: one name (or none) is all of the data, of several nothing is known
+    expect(partList(undefined, ["a.sct"], [4, 1, 0], add, from, true)).toEqual([...kept, ...mine]);
+    expect(partList(undefined, undefined, [4, 1, 0], add, from, true)).toEqual([
+      [EARLIER, 0, 0, 0],
+      ...mine,
+    ]);
+    expect(partList(undefined, ["a.sct", "z.sct"], [4, 1, 0], add, from, true)).toEqual(mine);
+    // kept starts that do not fit the lists as they are (here: beyond them) count as none
+    expect(partList([["a.sct", 5, 0, 0]], ["a.sct"], [4, 1, 0], add, from, true)).toEqual([
+      ...kept,
+      ...mine,
+    ]);
+    // ESE data has two lists
+    expect(partList(undefined, [], [3, 9], ["b.ese"], [[3, 9]], true)).toEqual([
+      [EARLIER, 0, 0],
+      ["b.ese", 3, 9],
+    ]);
+  });
   it("namedFirst: published names before procedure points, order kept within each", () => {
     expect(namedFirst(["20LOC", "CF27", "ALBER", "BUR", "D123A", "MOPIL", "B"])).toEqual([
       "ALBER",
@@ -2197,113 +2637,127 @@ describe.skipIf(!real)("real packages (SBX_SECTORS, SBX_SECTOR_FILES=A,B)", () =
   });
   it("picked in any order, the files are taken in the order they were loaded in", () => {
     const { sct, ese } = load();
+    for (const [kind, data] of [
+      ["sct", sct],
+      ["ese", ese],
+    ] as [Kind, any[]][]) {
+      const names = NAMES.map((x) => `${x}.${kind}`);
+      const files = names.map((n, i): [string, any] => [n, data[i]]);
+      const all = [...files.keys()];
+      const back = [...all].reverse();
+      // loaded under these names; under other names; the first as 7.14 left it and the others merged since
+      const named = history(kind, files);
+      const old = history(
+        kind,
+        files.map(([n, d]): [string, any] => [`old_${n}`, d]),
+      );
+      const upgraded = files
+        .slice(1)
+        .reduce<Kept>((was, f) => step(kind, was, [f], "merge"), { data: data[0] });
+      expect(upgraded.files).toEqual([EARLIER, ...names.slice(1)]);
+      for (const was of [named, old, upgraded])
+        for (const o of [all, back]) {
+          const t = step(
+            kind,
+            was,
+            o.map((i) => files[i]),
+            "replace",
+          );
+          expect(t.taken).toEqual(names);
+          // …and the REPLACE stores what is loaded, to the letter
+          expect(JSON.stringify(t.data)).toBe(JSON.stringify(named.data));
+        }
+    }
     const ab = combineSct(emptySct(), sct).data;
     const abe = combineEse(emptyEse(), ese).data;
-    const all = [...sct.keys()];
-    const back = [...all].reverse();
-    const sctNames = NAMES.map((x) => `${x}.sct`);
-    const eseNames = NAMES.map((x) => `${x}.ese`);
-    const pick = <T>(names: string[], data: T[], order: number[]) =>
-      order.map((i) => ({ name: names[i], data: data[i] }));
-    const takenNames = (order: number[], picked: { name: string }[]) =>
-      order.map((i) => picked[i].name);
-    // by the list, under other names, and with the first package as earlier data
-    for (const listed of [
-      sctNames,
-      sctNames.map((x) => `old_${x}`),
-      [EARLIER, ...sctNames.slice(1)],
-    ])
-      for (const o of [all, back]) {
-        const picked = pick(sctNames, sct, o);
-        expect(takenNames(sctTakeOrder(ab, listed, picked), picked)).toEqual(sctNames);
-      }
-    for (const listed of [
-      eseNames,
-      eseNames.map((x) => `old_${x}`),
-      [EARLIER, ...eseNames.slice(1)],
-    ])
-      for (const o of [all, back]) {
-        const picked = pick(eseNames, ese, o);
-        expect(takenNames(eseTakeOrder(abe, listed, picked), picked)).toEqual(eseNames);
-      }
-    // a REPLACE by all of them in that order stores what is loaded, to the letter, and changes none of it
-    expect(JSON.stringify(combineSct(emptySct(), sct).data)).toBe(JSON.stringify(ab));
     const same = sctChanged(ab, ab);
     expect([same.fixes.size, same.airports.size, same.runways.size]).toEqual([0, 0, 0]);
     expect(eseChanged(abe, abe).positions.size).toBe(0);
     // taken the other way round, the names the packages place differently would move
-    const flipped = sctChanged(
-      ab,
-      combineSct(
-        emptySct(),
-        back.map((i) => sct[i]),
-      ).data,
-    );
+    const flipped = sctChanged(ab, combineSct(emptySct(), [...sct].reverse()).data);
     expect(flipped.fixes.size).toBe(combineSct(sct[0], sct.slice(1)).stats.elsewhere.length);
     expect(combineSct(ab, sct).stats.altered).toEqual([]);
   });
-  it("a next cycle of the first package keeps its place: named, as earlier data, renamed, and with only it loaded", () => {
+  it("a next cycle of the first package keeps its place: named, as earlier data, renamed, with only it loaded, merged first", () => {
     const { sct, ese } = load();
-    const ab = combineSct(emptySct(), sct).data;
-    const abe = combineEse(emptyEse(), ese).data;
-    const sctNames = NAMES.map((x) => `${x}.sct`);
-    const eseNames = NAMES.map((x) => `${x}.ese`);
-    // a tenth of its fixes moved; a third of its STARs revised, a quarter of its positions renamed
+    // a tenth of its fixes moved; a third of its STARs revised, every STAR of its busiest
+    // airport renumbered (ROXOG1H → ROXOG2H), a quarter of its positions renamed
     const next = clone(sct[0]);
     next.waypoints.forEach((w: any, i: number) => {
       if (i % 10 === 0) w.lat += 0.5;
     });
     const nextEse = clone(ese[0]);
+    const perAirport = new Map<string, number>();
+    for (const s2 of nextEse.stars)
+      perAirport.set(s2.airport, (perAirport.get(s2.airport) || 0) + 1);
+    const busiest = [...perAirport].sort((x, y) => y[1] - x[1])[0][0];
+    let renumbered = 0;
     nextEse.stars.forEach((s2: any, i: number) => {
       if (i % 3 === 0) s2.waypoints = [...s2.waypoints, "ZZNEW"];
+      if (s2.airport !== busiest) return;
+      const name = s2.name.replace(
+        /(\d)([A-Z]?)(?=x|$)/g,
+        (_m: string, d: string, l: string) => `${(+d % 9) + 1}${l}`,
+      );
+      if (name !== s2.name) renumbered++;
+      s2.name = name;
     });
+    // (more than a tenth of its STARs: by their full names this file would not be known again)
+    expect(renumbered).toBeGreaterThan(nextEse.stars.length / 10);
     nextEse.positions.forEach((p: any, i: number) => {
       if (i % 4 === 0) p.name = `${p.name} (new)`;
     });
-    // the others in front of it
-    const pickedSct = [
-      ...sct.slice(1).map((data, i) => ({ name: sctNames[i + 1], data })),
-      { name: sctNames[0], data: next },
-    ];
-    const pickedEse = [
-      ...ese.slice(1).map((data, i) => ({ name: eseNames[i + 1], data })),
-      { name: eseNames[0], data: nextEse },
-    ];
-    const last = pickedSct.length - 1;
-    for (const listed of [sctNames, [EARLIER, ...sctNames.slice(1)]])
-      expect(sctTakeOrder(ab, listed, pickedSct)[0]).toBe(last);
-    for (const listed of [eseNames, [EARLIER, ...eseNames.slice(1)]])
-      expect(eseTakeOrder(abe, listed, pickedEse)[0]).toBe(last);
-    const renamed = <T>(l: { name: string; data: T }[]) =>
-      l.map((f) => ({ ...f, name: `2613_${f.name}` }));
-    expect(sctTakeOrder(ab, sctNames, renamed(pickedSct))[0]).toBe(last);
-    expect(eseTakeOrder(abe, eseNames, renamed(pickedEse))[0]).toBe(last);
-    // only the first package loaded, the others picked along with its next cycle: they are new and follow
-    expect(sctTakeOrder(sct[0], [sctNames[0]], pickedSct)[0]).toBe(last);
-    expect(eseTakeOrder(ese[0], [eseNames[0]], pickedEse)[0]).toBe(last);
-    // …and the same when it was loaded before 7.15.0 and has no name: one entry to fill, and it is the one
-    for (const listed of [[], [EARLIER], ["pasted text"]]) {
-      expect(sctTakeOrder(sct[0], listed, pickedSct)[0]).toBe(last);
-      expect(eseTakeOrder(ese[0], listed, pickedEse)[0]).toBe(last);
-      expect(sctTakeOrder(sct[0], listed, renamed(pickedSct))[0]).toBe(last);
-      expect(eseTakeOrder(ese[0], listed, renamed(pickedEse))[0]).toBe(last);
+    for (const [kind, data, cycle] of [
+      ["sct", sct, next],
+      ["ese", ese, nextEse],
+    ] as [Kind, any[], any][]) {
+      const names = NAMES.map((x) => `${x}.${kind}`);
+      const files = names.map((n, i): [string, any] => [n, data[i]]);
+      // the others in front of the next cycle
+      const picked: [string, any][] = [...files.slice(1), [names[0], cycle]];
+      const renamed = picked.map(([n, d]): [string, any] => [`2613_${n}`, d]);
+      const upgraded = files
+        .slice(1)
+        .reduce<Kept>((was, f) => step(kind, was, [f], "merge"), { data: data[0] });
+      for (const was of [history(kind, files), upgraded]) {
+        expect(step(kind, was, picked, "replace").taken[0]).toBe(names[0]);
+        expect(step(kind, was, renamed, "replace").taken).toEqual(names.map((n) => `2613_${n}`));
+      }
+      // only the first package loaded — under its name, as 7.14 left it, as pasted text — and the
+      // others, never loaded, picked along with its next cycle: they are new and follow
+      for (const was of [
+        history(kind, [files[0]]),
+        { data: data[0] },
+        { data: data[0], files: ["pasted text"] },
+      ]) {
+        expect(step(kind, was, picked, "replace").taken[0]).toBe(names[0]);
+        expect(step(kind, was, renamed, "replace").taken[0]).toBe(`2613_${names[0]}`);
+      }
+      // merged instead (on its own, or with the others in front): named beside the earlier data,
+      // so the REPLACE after it takes the first package first again
+      for (const merged of [[picked[picked.length - 1]], picked]) {
+        const m = step(kind, upgraded, merged, "merge");
+        expect(m.files).toEqual([EARLIER, ...names]);
+        for (const again of [picked, [...picked].reverse()])
+          expect(step(kind, m, again, "replace").taken).toEqual(names);
+      }
     }
     // …also when ONE position of it changed and nothing else
     const one = clone(ese[0]);
     one.positions[0].name = `${one.positions[0].name} (new)`;
-    for (const picked of [
-      [
-        { name: eseNames[1], data: ese[1] },
-        { name: eseNames[0], data: one },
-      ],
-      [
-        { name: eseNames[0], data: one },
-        { name: eseNames[1], data: ese[1] },
-      ],
-    ])
-      expect(eseTakeOrder(ese[0], [eseNames[0]], picked).map((i) => picked[i].name)).toEqual(
-        eseNames.slice(0, 2),
-      );
+    const eseNames = NAMES.map((x) => `${x}.ese`);
+    for (const was of [history("ese", [[eseNames[0], ese[0]]]), { data: ese[0] }])
+      for (const picked of [
+        [
+          [eseNames[1], ese[1]],
+          [eseNames[0], one],
+        ],
+        [
+          [eseNames[0], one],
+          [eseNames[1], ese[1]],
+        ],
+      ] as [string, any][][])
+        expect(step("ese", was, picked, "replace").taken).toEqual(eseNames.slice(0, 2));
   });
   it("inside a FIR after the merge = inside it in one of the files; no line lost, invented or repeated", () => {
     const { sct, ese } = load();
