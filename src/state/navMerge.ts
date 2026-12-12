@@ -603,12 +603,19 @@ export function oldEse(
 // 2. An entry no picked file is named after ("earlier data", pasted text, a
 //    file that comes back under another name) can be stood for by one other
 //    picked file: one that holds nearly all the names the entry brought, AND
-//    nearly all of whose own names the lists held by the end of that stretch
-//    (LOADED_SHARE, both ways: a neighbouring region's file holds much of a
-//    package but not that much of it, or holds it and much else; the file
-//    that brought the stretch had all its names there by then). One file per
-//    entry and one entry per file, the best fit overall; whole entries
-//    decide between files that hold the same names.
+//    nearly all of whose own names the lists held by the end of its last
+//    stretch (LOADED_SHARE, both ways: a neighbouring region's file holds
+//    much of a package but not that much of it, or holds it and much else;
+//    the file that brought the stretch had all its names there by then).
+//    One file per entry and one entry per file, the best fit overall: first
+//    the files whose own names are nearly all the entry's own — there by the
+//    end of its first stretch, or brought by its later ones (a package that
+//    was merged again has a last stretch after the packages loaded since,
+//    so the second limit alone no longer keeps out a bigger file that holds
+//    it) — then by names, then whole entries. (A file that is beyond the
+//    limits against its own package's entry has no fit there; if it holds
+//    all of a smaller package that was merged again, that entry is the only
+//    one it fits, and it stands for it.)
 // 3. Every other file is new: after those, in the order picked.
 //
 // A name here is what a next cycle keeps: a fix's or an airport's name, a
@@ -651,9 +658,10 @@ export interface Take {
 
 /** A file stands for a loaded entry when it holds at least this share of the
  *  names the entry brought, and at least this share of its own names was in
- *  the lists by the end of the entry's stretch. A next cycle drops and adds
- *  few; the files of two neighbouring regions share less than this one way
- *  or the other. */
+ *  the lists by the end of the entry's last stretch; it is preferred where
+ *  this share of its own names is the entry's own (see the order above). A
+ *  next cycle drops and adds few; the files of two neighbouring regions
+ *  share less than this one way or the other. */
 export const LOADED_SHARE = 0.9;
 
 export const EARLIER = "earlier data";
@@ -713,25 +721,38 @@ function takeOrder(readings: Reading[], kept: unknown, keptParts: unknown, names
       lists.map((l) => l.length),
     );
     // what each open entry brought, list by list (keys of two lists kept
-    // apart), and where its last stretch ends
-    type Brought = { names: Set<string>; entries: Set<string>; ends: number[] };
+    // apart); where its first stretch ends and its last one; and its later
+    // stretches (a package merged again: what its newer copies brought)
+    type Brought = {
+      names: Set<string>;
+      entries: Set<string>;
+      ends: number[];
+      firstEnds: number[];
+      later: [number, number][][];
+    };
     const brought = new Map<number, Brought>();
     parts.forEach((p, j) => {
       const e = listed.indexOf(p[0]);
       if (!open.includes(e)) return;
+      const again = brought.has(e);
       const b = brought.get(e) || {
         names: new Set<string>(),
         entries: new Set<string>(),
         ends: [],
+        firstEnds: [],
+        later: readings.map(() => []),
       };
       brought.set(e, b);
       readings.forEach((r, c) => {
+        const from = p[c + 1] as number;
         const to = j + 1 < parts.length ? (parts[j + 1][c + 1] as number) : lists[c].length;
-        for (let i = p[c + 1] as number; i < to; i++) {
+        for (let i = from; i < to; i++) {
           b.names.add(`${c}:${r.name(lists[c][i])}`);
           b.entries.add(`${c}:${r.entry(lists[c][i])}`);
         }
         b.ends[c] = to;
+        if (again) b.later[c].push([from, to]);
+        else b.firstEnds[c] = to;
       });
     });
     // where each loaded name first is, to tell what the lists held by then
@@ -745,9 +766,14 @@ function takeOrder(readings: Reading[], kept: unknown, keptParts: unknown, names
     });
     // How well a free file fits an open entry — the share of the names the
     // entry brought that it holds, of the entries, and of its own names that
-    // the lists held by the end of that stretch (the file that brought it had
-    // them all there) — or nothing, below LOADED_SHARE in the first or last.
-    type Fit = [number, number, number];
+    // the lists held by the end of the entry's last stretch (the file that
+    // brought it had them all there) — or nothing, below LOADED_SHARE in the
+    // first or last. Ahead of those, whether nearly all its own names are the
+    // entry's own: in the lists by the end of its FIRST stretch, or brought
+    // by one of its later ones. A package merged again has a last stretch
+    // after the packages loaded since; a bigger file that holds it and much
+    // else passes the last gate for it then, but its own names are not its.
+    type Fit = [number, number, number, number];
     const fit = new Map<string, Fit>();
     for (const i of free) {
       const mine = readings.map((r) => new Set((r.files[i] || []).map(r.name)));
@@ -770,16 +796,29 @@ function takeOrder(readings: Reading[], kept: unknown, keptParts: unknown, names
         if (there < LOADED_SHARE * size) continue;
         let same = 0;
         for (const k of b.entries) if (has(whole, k)) same++;
-        fit.set(`${i}:${e}`, [held / b.names.size, same / b.entries.size, there / size]);
+        let its = 0;
+        mine.forEach((m, c) => {
+          for (const k of m) {
+            const at = first[c].get(k) ?? Infinity;
+            if (at < b.firstEnds[c] || b.later[c].some(([f, t]) => at >= f && at < t)) its++;
+          }
+        });
+        fit.set(`${i}:${e}`, [
+          its >= LOADED_SHARE * size ? 1 : 0,
+          held / b.names.size,
+          same / b.entries.size,
+          there / size,
+        ]);
       }
     }
-    // The best fit overall: the most of the names, then of the entries, then
-    // of the files' own names. Of equal fits, the one that leaves the earlier
+    // The best fit overall: the most files whose own names are the entry's
+    // own, then the most of the names, of the entries, of the files' own
+    // names. Of equal fits, the one that leaves the earlier
     // entry open stays — a file as it was loaded holds every entry of its own
     // stretch and can hold every entry of an earlier one, never of a later
     // one — then the file picked first.
     const better = (a: Fit, b: Fit) => {
-      for (let n = 0; n < 3; n++) if (Math.abs(a[n] - b[n]) > 1e-9) return a[n] > b[n];
+      for (let n = 0; n < 4; n++) if (Math.abs(a[n] - b[n]) > 1e-9) return a[n] > b[n];
       return false;
     };
     const entries = [...brought.keys()]
@@ -789,7 +828,7 @@ function takeOrder(readings: Reading[], kept: unknown, keptParts: unknown, names
     type Best = { score: Fit; pairs: [number, number][] };
     const seen = new Map<string, Best>();
     const best = (at: number, used: number[]): Best => {
-      if (at === entries.length) return { score: [0, 0, 0], pairs: [] };
+      if (at === entries.length) return { score: [0, 0, 0, 0], pairs: [] };
       const key = `${at}|${used.join()}`;
       const known = seen.get(key);
       if (known) return known;
@@ -803,7 +842,12 @@ function takeOrder(readings: Reading[], kept: unknown, keptParts: unknown, names
           [...used, i].sort((a, b) => a - b),
         );
         const mine: Best = {
-          score: [rest.score[0] + f[0], rest.score[1] + f[1], rest.score[2] + f[2]],
+          score: [
+            rest.score[0] + f[0],
+            rest.score[1] + f[1],
+            rest.score[2] + f[2],
+            rest.score[3] + f[3],
+          ],
           pairs: [[i, e], ...rest.pairs],
         };
         if (better(mine.score, top.score)) top = mine;
@@ -921,7 +965,9 @@ export function fileList(
  *  entry it stood for (`stands`, as for fileList); and under a name the list
  *  has but that has no stretch of its own — a name written beside an entry
  *  by an earlier merge — under the entry it was written beside: the nearest
- *  one before it that has. */
+ *  one before it that has. That walk is made only where the starts are known
+ *  from the top of the lists; in a list with names but no starts (a bundle
+ *  from elsewhere) a name without a stretch is a file of its own. */
 export function partList(
   prev: unknown,
   kept: unknown,
@@ -935,7 +981,11 @@ export function partList(
   const listed = loadedList(kept);
   const was = partsOf(prev, listed, lengths);
   const own = new Set(was.map((p) => p[0]));
+  // (only where the starts are known from the top of the lists — as 7.15
+  // keeps them: of a list with names but no starts, every name is a file)
+  const known = was.length > 0 && was[0].slice(1).every((x) => x === 0);
   const home = (n: string) => {
+    if (!known) return n;
     let e = listed.indexOf(n);
     while (e > 0 && !own.has(listed[e])) e--;
     return e >= 0 && own.has(listed[e]) ? listed[e] : n;
@@ -964,8 +1014,10 @@ export const eseLengths = (d: Partial<EseData> | null | undefined): number[] => 
  *  a kind were written with lists of the lengths kept beside them; lists of
  *  other lengths are not the ones they speak of — 7.14.0 loads a file and
  *  leaves those fields as they are, an import can be stored in part — and the
- *  kind is then earlier data: no names, no starts. (No lengths kept: nothing
- *  to check, as before they were.) */
+ *  kind is then earlier data: no names, no starts, and for ESE data no mark
+ *  either (a build before 7.12.0 loads the old shape and leaves the mark as
+ *  it is: oldEse then goes by what it sees, as for any data without it).
+ *  (No lengths kept: nothing to check, as before they were.) */
 export function metaFor(
   meta: unknown,
   sct: Partial<SctData> | null | undefined,
@@ -979,7 +1031,7 @@ export function metaFor(
   if (other(m.sctEnd, sctLengths(sct)))
     for (const f of ["sctFiles", "sctParts", "sctEnd"]) delete m[f];
   if (other(m.eseEnd, eseLengths(ese)))
-    for (const f of ["eseFiles", "eseParts", "eseEnd"]) delete m[f];
+    for (const f of ["eseFiles", "eseParts", "eseEnd", "eseGen"]) delete m[f];
   return m;
 }
 
