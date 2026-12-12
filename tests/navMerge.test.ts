@@ -3155,10 +3155,17 @@ describe("helpers", () => {
   });
   it("metaFor: the names and starts of a kind go with lists of the lengths kept beside them", () => {
     const sct = { waypoints: [1, 2, 3], airports: [1], runways: [] };
-    const ese = { positions: [1], stars: [1, 2], copx: [], gates: [1], firBounds: { LFFF: [] } };
+    // one FIR, its one line with a sector number (closed sector, as 7.12.0 and later parse it)
+    const ese = {
+      positions: [1],
+      stars: [1, 2],
+      copx: [],
+      gates: [1],
+      firBounds: { LFFF: [[46, 1, 47, 2, 0, 0, 3]] },
+    };
     expect([sctLengths(sct), eseLengths(ese)]).toEqual([
       [3, 1, 0],
-      [1, 2, 0, 1, 1],
+      [1, 2, 0, 1, 1, 1],
     ]);
     expect([
       sctLengths(null),
@@ -3166,7 +3173,7 @@ describe("helpers", () => {
       sctLengths({ waypoints: "x" as any }),
     ]).toEqual([
       [0, 0, 0],
-      [0, 0, 0, 0, 0],
+      [0, 0, 0, 0, 0, 0],
       [0, 0, 0],
     ]);
     const sctSays = {
@@ -3179,7 +3186,7 @@ describe("helpers", () => {
       eseAt: 2,
       eseFiles: ["a.ese"],
       eseParts: [["a.ese", 0, 0]],
-      eseEnd: [1, 2, 0, 1, 1],
+      eseEnd: [1, 2, 0, 1, 1, 1],
       eseGen: 712,
     };
     const meta = frozen({ ...sctSays, ...eseSays });
@@ -3190,6 +3197,11 @@ describe("helpers", () => {
     // 7.12.0 loads lists of the old shape and leaves the mark as it is; oldEse then goes by
     // what it sees
     expect(metaFor(meta, sct, { ...ese, firBounds: {} })).toEqual({ ...sctSays, eseAt: 2 });
+    // …and where the lengths stay: the same file loaded again by such a build, its line
+    // without the sector number
+    const oldShape = { ...ese, firBounds: { LFFF: [[46, 1, 47, 2, 0, 0]] } };
+    expect(eseLengths(oldShape).slice(0, 5)).toEqual(eseSays.eseEnd.slice(0, 5));
+    expect(metaFor(meta, sct, oldShape)).toEqual({ ...sctSays, eseAt: 2 });
     // …and a mark with no lengths kept beside it (written before they were) stays
     expect(metaFor({ eseAt: 2, eseGen: 712 }, sct, ese)).toEqual({ eseAt: 2, eseGen: 712 });
     for (const other of [

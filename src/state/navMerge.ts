@@ -995,7 +995,10 @@ export function partList(
 
 // ---------- what sb:meta says, and of which lists ----------
 /** The lengths of the lists of a kind, as sb:meta keeps them (sctEnd / eseEnd)
- *  with the names and starts written for those lists. */
+ *  with the names and starts written for those lists. For ESE data also how
+ *  many FIR lines carry a sector number: a build before 7.12.0 that loads
+ *  the same file again stores lists of the same lengths, but none of its
+ *  lines has a number. */
 const size = (l: unknown) => (Array.isArray(l) ? l.length : 0);
 export const sctLengths = (d: Partial<SctData> | null | undefined): number[] => [
   size(d?.waypoints),
@@ -1008,6 +1011,9 @@ export const eseLengths = (d: Partial<EseData> | null | undefined): number[] => 
   size(d?.copx),
   size(d?.gates),
   Object.keys(d?.firBounds || {}).length,
+  Object.values(d?.firBounds || {})
+    .flat()
+    .filter((sg) => Array.isArray(sg) && sg.length > 6).length,
 ];
 
 /** sb:meta as it can be gone by for these lists. The file names and starts of
@@ -1016,7 +1022,8 @@ export const eseLengths = (d: Partial<EseData> | null | undefined): number[] => 
  *  leaves those fields as they are, an import can be stored in part — and the
  *  kind is then earlier data: no names, no starts, and for ESE data no mark
  *  either (a build before 7.12.0 loads the old shape and leaves the mark as
- *  it is: oldEse then goes by what it sees, as for any data without it).
+ *  it is — the count of numbered FIR lines tells it even where the lengths
+ *  stay: oldEse then goes by what it sees, as for any data without it).
  *  (No lengths kept: nothing to check, as before they were.) */
 export function metaFor(
   meta: unknown,
