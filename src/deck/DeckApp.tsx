@@ -132,6 +132,8 @@ export default function DeckApp() {
     reason: "navdata" | "unread";
     detail: string;
     result: string;
+    /** unread: NAVDATA shows navdata nonetheless (loaded at a start like this one) */
+    showing?: boolean;
   } | null>(null);
   useEffect(
     () =>
@@ -304,7 +306,21 @@ export default function DeckApp() {
       setRampConfig(rc);
     }
     setLoaded(true);
-    if (navUnread()) setNavStoreAlert({ reason: "unread", detail: "", result: "" });
+    if (navUnread()) {
+      const lists = [
+        KEYS.waypoints,
+        KEYS.airports,
+        KEYS.runways,
+        KEYS.positions,
+        KEYS.stars,
+        KEYS.copx,
+        KEYS.gates,
+      ];
+      const showing =
+        lists.some((k) => (storage.get(k) || []).length > 0) ||
+        Object.keys(storage.get(KEYS.firBounds) || {}).length > 0;
+      setNavStoreAlert({ reason: "unread", detail: "", result: "", showing });
+    }
   }, []);
 
   // ---------- launch-time update check ----------
@@ -379,20 +395,23 @@ export default function DeckApp() {
     let cancelled = false;
     (async () => {
       const results: string[] = [];
-      try {
-        const r = await fetch("navdata.json", { cache: "no-cache" });
-        if (r.ok) {
-          const b = await r.json();
-          if (b.kind === "sweatbox-navdata") {
-            const existingTs = Math.max(navMeta?.sctAt || 0, navMeta?.eseAt || 0);
-            const bundleTs = b.exportedAt ? new Date(b.exportedAt).getTime() : 0;
-            if (!existingTs || bundleTs > existingTs) {
-              applyNavBundle(b);
-              results.push(`navdata${b.airac ? ` (AIRAC ${b.airac})` : ""}`);
+      // (not where the stored navdata could not be read: the bundle would go
+      // to localStorage and replace the stored navdata at the next start)
+      if (!navUnread())
+        try {
+          const r = await fetch("navdata.json", { cache: "no-cache" });
+          if (r.ok) {
+            const b = await r.json();
+            if (b.kind === "sweatbox-navdata") {
+              const existingTs = Math.max(navMeta?.sctAt || 0, navMeta?.eseAt || 0);
+              const bundleTs = b.exportedAt ? new Date(b.exportedAt).getTime() : 0;
+              if (!existingTs || bundleTs > existingTs) {
+                applyNavBundle(b);
+                results.push(`navdata${b.airac ? ` (AIRAC ${b.airac})` : ""}`);
+              }
             }
           }
-        }
-      } catch {}
+        } catch {}
       try {
         // NOTE: a pool.json beside the app that carries MORE entries than
         // the stored pool REPLACES it — including entries edited or copied
@@ -963,10 +982,11 @@ export default function DeckApp() {
   /** Navdata goes in again as it was loaded: the lists of a kind whole or not
    *  at all, with the sb:meta that names their files. Each kind on its own, so
    *  that one that still does not fit does not keep the other out — sb:meta
-   *  then keeps the names that are on disk for it (metaToStore). What could
-   *  not be stored is added to `failed`. (Navdata kept apart is written behind:
-   *  its refusal comes later, through storage.onFailure.) */
-  const retryNav = (failed: string[]) => {
+   *  then keeps the names that are on disk for it (metaToStore). Navdata kept
+   *  apart is written behind, so each kind waits for the store's answer before
+   *  the next (its refusal comes through storage.onFailure, back into
+   *  refusedKeys). What could not be stored is added to `failed`. */
+  const retryNav = async (failed: string[]) => {
     const live = liveValues();
     let stored = false;
     for (const [keys, what] of [
@@ -978,6 +998,13 @@ export default function DeckApp() {
       const set: [string, any][] = ks.map((k) => [k, live[k]()]);
       if (storeTogether([...set, [KEYS.navMeta, metaToStore(navMeta, ks)]])) {
         for (const k of ks) refusedKeys.current.delete(k);
+        if (navKeptApart()) {
+          await storageSettled();
+          if (ks.some((k) => refusedKeys.current.has(k))) {
+            failed.push(what);
+            continue;
+          }
+        }
         stored = true;
       } else failed.push(what);
     }
@@ -1349,13 +1376,13 @@ export default function DeckApp() {
           reason={navStoreAlert.reason}
           result={navStoreAlert.result}
           detail={navStoreAlert.detail}
+          showing={navStoreAlert.showing}
           onFreeSpace={() => {}}
           onRetry={async () => {
             if (navStoreAlert.reason === "unread") return window.location.reload();
             const failed: string[] = [];
-            retryNav(failed);
-            // (the store writes behind: a refusal comes back while it settles)
-            await storageSettled();
+            // (the store writes behind: retryNav waits for each kind's answer)
+            await retryNav(failed);
             const left = NAV_KEYS_LIST.some((k) => refusedKeys.current.has(k));
             if (!failed.length && !left) {
               setNavStoreAlert(null);
@@ -1387,7 +1414,10 @@ export default function DeckApp() {
               failed.push(slotNameRef.current);
             const refused = [...refusedKeys.current];
             const live = liveValues();
-            let navTried = false;
+            let navTried: Promise<void> | null = null;
+            // (navdata kept apart that the database refuses is NAVDATA NOT
+            // STORED's to say, not localStorage's)
+            const navFailed: string[] = [];
             for (const k of refused) {
               if (!NAV_KEYS.has(k)) {
                 if (k === KEYS.previewMaps) {
@@ -1397,15 +1427,17 @@ export default function DeckApp() {
                   else if (choice && !storage.set(k, choice)) failed.push("previewmaps");
                 } else if (live[k] && !storage.set(k, live[k]()))
                   failed.push(k === KEYS.perf ? "the performance table" : k.replace(/^sb:/, ""));
-              } else if (!navTried) {
-                navTried = true;
-                retryNav(failed);
-              }
+              } else if (!navTried) navTried = retryNav(navFailed);
             }
             setSlotList(slots.listSlots());
             // Navdata kept apart is written behind: a refusal of it comes while
-            // the store settles, and its own dialog says so.
+            // the store settles, and its own dialog says so — or, stored now,
+            // no longer has anything to say.
+            await navTried;
             await storageSettled();
+            if (!navKeptApart()) failed.push(...navFailed);
+            if (!NAV_KEYS_LIST.some((k) => refusedKeys.current.has(k)))
+              setNavStoreAlert((a) => (a?.reason === "navdata" ? null : a));
             if (!failed.length) {
               for (const k of [...refusedKeys.current])
                 if (!(navKeptApart() && NAV_KEYS.has(k))) refusedKeys.current.delete(k);

@@ -60,7 +60,13 @@ async function deck({ init, quota } = {}) {
   }));
   const settled = () => page.evaluate(async () => { const s = await import("/src/state/storage.ts"); await s.storageSettled(); return s.navKeptApart(); });
   const dialog = page.locator("[data-storage-dialog]");
-  return { ctx, page, errors, go, openNav, load, counts, db, settled, dialog, close: () => ctx.close() };
+  const hold = async (loc) => { const b = await loc.boundingBox(); await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down(); await page.waitForTimeout(1300); await page.mouse.up(); await page.waitForTimeout(500); };
+  const clear = (t) => hold(card(t).locator('button:has-text("CLEAR")'));
+  // a write localStorage refuses (more than its 5 million characters), through the app's storage
+  const refuseLs = () => page.evaluate(async () => (await import("/src/state/storage.ts")).storage.set("sb:big", "y".repeat(6_000_000)));
+  const cdp = quota ? await ctx.newCDPSession(page) : null;
+  const setQuota = (q) => cdp.send("Storage.overrideQuotaForOrigin", { origin: URL.slice(0, -1), quotaSize: q });
+  return { ctx, page, errors, go, openNav, load, counts, db, settled, dialog, hold, clear, refuseLs, setQuota, card, close: () => ctx.close() };
 }
 const files = (meta) => JSON.parse(meta || "{}");
 
@@ -82,6 +88,15 @@ const files = (meta) => JSON.parse(meta || "{}");
   s = await d.db();
   check(JSON.parse(s["sb:wpts"])[0].name === "NEWFX" && s["sb:pos"] === JSON.stringify(pos), "the sector kind found in localStorage replaces the sector data; the ESE data stays");
   check(JSON.stringify(files(s["sb:meta"])) === JSON.stringify({ sctFiles: ["NEW.sct"], eseFiles: ["OLD.ese"] }), `sb:meta: the sector fields are localStorage's, the ESE ones the database's (${s["sb:meta"]})`);
+  await d.openNav();
+  let c = await d.counts();
+  check(c.WAYPOINTS === "1" && c.POSITIONS === "1" && (await d.card("ESE file (.ese)").locator("[data-nav-files]").textContent()).includes("OLD.ese"), `and the deck shows both at once: NEWFX, and OLD.ese's position (${JSON.stringify(c)})`);
+  // that version clears the sector data (sctAt null, no lists): the CLEAR holds here too
+  await d.page.evaluate(() => localStorage.setItem("sb:meta", JSON.stringify({ sctAt: null, sctFiles: [] })));
+  await d.go(); await d.settled();
+  s = await d.db();
+  check(!("sb:wpts" in s) && s["sb:pos"] === JSON.stringify(pos) && files(s["sb:meta"]).eseFiles?.join() === "OLD.ese" && !files(s["sb:meta"]).sctFiles?.length, "a CLEAR made by that version takes the sector data out of the database; the ESE data stays");
+  check(await d.page.evaluate(() => localStorage.getItem("sb:navdb")) === "1", "the mark stays while the database holds navdata lists");
   check(d.errors.length === 0, `no page errors (${d.errors.join("; ")})`);
   await d.close();
 }
@@ -109,8 +124,26 @@ const files = (meta) => JSON.parse(meta || "{}");
   check((await d.dialog.textContent()).includes("Refused again"), "TRY AGAIN, still too big: refused again, said so");
   check(await d.page.evaluate(() => localStorage.getItem("sb:snap:Keep") !== null), "REWIND history untouched");
   await d.dialog.locator('button:has-text("LATER")').click();
+  // a localStorage refusal on top: STORAGE FULL; FREE SPACE while the database still refuses
+  await d.refuseLs(); await d.page.waitForTimeout(400);
+  check((await d.dialog.getAttribute("data-storage-reason")) === "full", "a refused localStorage write: STORAGE FULL");
+  await d.hold(d.dialog.locator('button:has-text("FREE SPACE")'));
+  await d.settled(); await d.page.waitForTimeout(400);
+  check((await d.dialog.getAttribute("data-storage-reason")) === "navdata", "FREE SPACE cannot store the navdata: NAVDATA NOT STORED is shown again");
+  await d.dialog.locator('button:has-text("TRY AGAIN")').click(); await d.page.waitForTimeout(800);
+  s = await d.db();
+  check((await d.dialog.textContent()).includes("Refused again") && files(s["sb:meta"]).sctFiles?.join() === "SMALL.sct" && JSON.parse(s["sb:wpts"]).length === 20, "TRY AGAIN: refused again; the database's sb:meta still names SMALL.sct over its 20 fixes");
+  await d.dialog.locator('button:has-text("LATER")').click();
+  // the disk freed, then FREE SPACE: the navdata goes in, and NAVDATA NOT STORED has nothing left to say
+  await d.page.evaluate(() => localStorage.setItem("sb:snap:Keep", JSON.stringify([{ at: 1, label: "x", aircraft: [] }])));
+  await d.setQuota(200 * 1024 * 1024);
+  await d.refuseLs(); await d.page.waitForTimeout(400);
+  await d.hold(d.dialog.locator('button:has-text("FREE SPACE")'));
+  await d.settled(); await d.page.waitForTimeout(400);
+  s = await d.db();
+  check(await d.dialog.count() === 0 && files(s["sb:meta"]).sctFiles?.join() === "BIG.sct" && JSON.parse(s["sb:wpts"]).length === 20000, "FREE SPACE with room: BIG.sct stored, no dialog left");
   await d.go(); await d.openNav();
-  check((await d.counts()).WAYPOINTS === "20", "after a restart: SMALL.sct, as stored");
+  check((await d.counts()).WAYPOINTS === "20000", "after a restart: BIG.sct, as stored");
   check(d.errors.length === 0, `no page errors (${d.errors.join("; ")})`);
   await d.close();
 }
@@ -135,7 +168,14 @@ const files = (meta) => JSON.parse(meta || "{}");
 
 // ---------- 4. the connection lost (WebKit: "Connection to Indexed Database server lost"): TRY AGAIN reopens ----------
 {
-  const d = await deck({ init: `(() => { const open = IDBFactory.prototype.open; IDBFactory.prototype.open = function (...a) { const r = open.apply(this, a); r.addEventListener("success", () => (window.__dbs = [...(window.__dbs || []), r.result])); return r; }; })();` });
+  const d = await deck({ init: `(() => { const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function (...a) {
+      if (window.__failOpen > 0) { window.__failOpen--; throw new DOMException("backing store", "UnknownError"); }
+      const r = open.apply(this, a); r.addEventListener("success", () => (window.__dbs = [...(window.__dbs || []), r.result])); return r; };
+    // connections marked lost answer as WebKit's do: "Connection to Indexed Database server lost"
+    const tx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function (...a) { if (window.__lost && window.__lost.has(this)) throw new DOMException("Connection to Indexed Database server lost", "UnknownError"); return tx.apply(this, a); };
+  })();`, quota: 1024 * 1024 * 1024 });
   await d.settled(); await d.openNav();
   await d.page.evaluate(() => window.__dbs.forEach((x) => x.close()));
   await d.load("Sector file (.sct)", [file("C.sct", sct(15, "C"))]);
@@ -146,19 +186,69 @@ const files = (meta) => JSON.parse(meta || "{}");
   check(await d.dialog.count() === 0, "TRY AGAIN opens a new connection and stores it");
   const s = await d.db();
   check(files(s["sb:meta"]).sctFiles?.join() === "C.sct" && JSON.parse(s["sb:wpts"]).length === 15, "C.sct is in the database");
+  // UnknownError on the connection (WebKit's lost server): TRY AGAIN opens a new one
+  await d.page.evaluate(() => (window.__lost = new Set(window.__dbs)));
+  await d.load("Sector file (.sct)", [file("D.sct", sct(16, "D"))], "REPLACE");
+  await d.settled(); await d.page.waitForTimeout(300);
+  check((await d.dialog.textContent()).includes("UnknownError"), "a lost connection (UnknownError) is said");
+  await d.dialog.locator('button:has-text("TRY AGAIN")').click(); await d.page.waitForTimeout(800);
+  check(await d.dialog.count() === 0 && files((await d.db())["sb:meta"]).sctFiles?.join() === "D.sct", "TRY AGAIN on a new connection: D.sct stored");
+  // a connection the webview closes (a close event): the next write opens a new one, nothing said
+  await d.page.evaluate(() => (window.__lost = null));
+  const cdp = await d.ctx.newCDPSession(d.page);
+  await cdp.send("Storage.clearDataForOrigin", { origin: URL.slice(0, -1), storageTypes: "indexeddb" });
+  await d.page.waitForTimeout(300);
+  await d.load("Sector file (.sct)", [file("E.sct", sct(17, "E"))], "REPLACE");
+  await d.settled(); await d.page.waitForTimeout(300);
+  check(await d.dialog.count() === 0 && files((await d.db())["sb:meta"]).sctFiles?.join() === "E.sct", "after the webview closed the connection: E.sct stored on a new one, no dialog");
+  // an open that fails once: the next TRY AGAIN opens again
+  await d.page.evaluate(() => { window.__dbs.forEach((x) => x.close()); window.__failOpen = 1; });
+  await d.load("Sector file (.sct)", [file("C.sct", sct(15, "C"))], "REPLACE");
+  await d.settled(); await d.page.waitForTimeout(300);
+  await d.dialog.locator('button:has-text("TRY AGAIN")').click(); await d.page.waitForTimeout(800);
+  if (await d.dialog.count()) { await d.dialog.locator('button:has-text("TRY AGAIN")').click(); await d.page.waitForTimeout(800); }
+  check(await d.dialog.count() === 0 && files((await d.db())["sb:meta"]).sctFiles?.join() === "C.sct", "an open that failed once is tried anew: C.sct stored");
   await d.go(); await d.openNav();
   check((await d.counts()).WAYPOINTS === "15", "and back after a restart");
   // ---------- 5. a start where the database does not open: NAVDATA NOT READ ----------
+  const bundle = { kind: "sweatbox-navdata", exportedAt: "2020-01-01T00:00:00Z", waypoints: [{ name: "OLDJS", lat: 1, lon: 1, type: "FIXES" }], airports: [], runways: [], navMeta: {} };
+  await d.page.route("**/navdata.json", (r) => r.fulfill({ json: bundle }));
   await d.page.evaluate(() => sessionStorage.setItem("broken", "1"));
   await d.ctx.addInitScript(() => { if (sessionStorage.getItem("broken")) IDBFactory.prototype.open = function () { throw new DOMException("backing store", "UnknownError"); }; });
   await d.go();
-  check(await d.dialog.count() === 1 && (await d.dialog.getAttribute("data-storage-reason")) === "unread" && (await d.dialog.textContent()).includes("could not be read this time"), "a start that cannot open the database says the stored navdata was not read");
-  check(await d.page.evaluate(() => localStorage.getItem("sb:wpts")) === null, "nothing written to localStorage on its own");
-  await d.page.evaluate(() => sessionStorage.removeItem("broken"));
-  await d.dialog.locator('button:has-text("RELOAD")').click();
-  await d.page.waitForTimeout(1200);
+  check(await d.dialog.count() === 1 && (await d.dialog.getAttribute("data-storage-reason")) === "unread" && (await d.dialog.textContent()).includes("so NAVDATA shows none"), "a start that cannot open the database says the stored navdata was not read, and that NAVDATA shows none");
+  check(await d.page.evaluate(() => localStorage.getItem("sb:wpts")) === null, "nothing written to localStorage on its own — not even the navdata.json beside the app");
+  // (navdata.json beside the app is imported at any start that holds no navdata: not part of what follows)
+  await d.page.unroute("**/navdata.json");
+  await d.dialog.locator('button:has-text("RELOAD")').click(); await d.page.waitForTimeout(1200);
+  check((await d.dialog.getAttribute("data-storage-reason")) === "unread", "RELOAD while the database still does not open: said again");
+  await d.dialog.locator('button:has-text("LATER")').click();
+  // a sector file loaded at such a start (it goes to localStorage), then another such start
   await d.openNav();
-  check(await d.dialog.count() === 0 && (await d.counts()).WAYPOINTS === "15", "RELOAD: read again, C.sct back");
+  await d.load("Sector file (.sct)", [file("L.sct", sct(5, "L"))]);
+  await d.go();
+  check((await d.dialog.textContent()).includes("What NAVDATA shows was loaded at a start like this one"), "next such start: what NAVDATA shows is said to come from a start like this one");
+  await d.dialog.locator('button:has-text("LATER")').click();
+  await d.openNav();
+  await d.clear("Sector file (.sct)");
+  // the database opens again: the CLEAR made meanwhile holds, C.sct does not come back
+  await d.page.evaluate(() => sessionStorage.removeItem("broken"));
+  await d.go(); await d.settled(); await d.openNav();
+  const s5 = await d.db();
+  check(await d.dialog.count() === 0 && (await d.counts()).WAYPOINTS === "0" && !("sb:wpts" in s5), "read again: the sector data cleared at the unread start stays cleared");
+  check(await d.page.evaluate(() => localStorage.getItem("sb:navdb")) === null, "no navdata lists left in the database: no mark");
+  await d.close();
+}
+
+// ---------- 5b. a profile that never stored navdata: an unread start says nothing ----------
+{
+  const d = await deck();
+  await d.settled();
+  check(await d.page.evaluate(() => localStorage.getItem("sb:navdb")) === null, "an empty database is not marked");
+  await d.page.evaluate(() => sessionStorage.setItem("broken", "1"));
+  await d.ctx.addInitScript(() => { if (sessionStorage.getItem("broken")) IDBFactory.prototype.open = function () { throw new DOMException("backing store", "UnknownError"); }; });
+  await d.go();
+  check(await d.dialog.count() === 0, "a start that cannot open an empty database says nothing");
   await d.close();
 }
 

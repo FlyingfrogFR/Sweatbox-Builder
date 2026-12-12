@@ -10,10 +10,10 @@
 // written together (storeTogether) is stored whole or not at all.
 //
 // A batch the database refuses is put back, in memory, to what the database
-// holds, and reported as a refused localStorage write is (storage.onFailure):
-// the deck keeps what it loaded in memory, says so, and FREE SPACE writes it
-// again. Where IndexedDB cannot be opened, navdata stays in localStorage as
-// before (storage.ts initStorage).
+// holds, and told to storage.onFailure as the navdata store's (navStore =
+// true): the deck keeps what it loaded in memory and opens NAVDATA NOT STORED,
+// whose TRY AGAIN writes it again. Where IndexedDB cannot be opened, navdata
+// stays in localStorage as before (storage.ts initStorage).
 
 /** Where the strings are kept. A commit is one transaction: all or nothing. */
 export interface KvDriver {
@@ -35,6 +35,8 @@ export function createNavStore(
   navKeys: ReadonlySet<string>,
   onFail: (key: string, error: unknown) => void,
   schedule: (f: () => void) => void = queueMicrotask,
+  /** after the start and each commit: the keys the database now holds */
+  onStored: (keys: string[]) => void = () => {},
 ) {
   /** What the app reads: the database, plus the writes on their way to it. */
   const cache = new Map<string, string>();
@@ -60,6 +62,7 @@ export function createNavStore(
       .then(
         () => {
           for (const [k, w] of batch) w.v === null ? disk.delete(k) : disk.set(k, w.v);
+          onStored([...disk.keys()]);
         },
         (e) => {
           for (const [k, w] of batch) {
@@ -129,6 +132,7 @@ export function createNavStore(
         cache.set(k, v);
         disk.set(k, v);
       }
+      onStored([...disk.keys()]);
     },
     get: (k: string): string | null => cache.get(k) ?? null,
     set: (k: string, raw: string) => write(k, raw),
@@ -145,6 +149,7 @@ export function createNavStore(
 /** The IndexedDB driver: one database, one store of strings by key. */
 export function idbDriver(name = "sweatbox-builder", store = "kv"): KvDriver {
   let opened: Promise<IDBDatabase> | null = null;
+  // (any failed open — a refused request, or one that throws — is tried anew next time)
   const open = () =>
     (opened ??= new Promise<IDBDatabase>((resolve, reject) => {
       const r = indexedDB.open(name, 1);
@@ -170,6 +175,9 @@ export function idbDriver(name = "sweatbox-builder", store = "kv"): KvDriver {
         opened = null;
         reject(new Error("IndexedDB is blocked"));
       };
+    }).catch((e) => {
+      opened = null;
+      throw e;
     }));
   /** A refusal that says the connection is gone: the next attempt opens a new one. */
   const lost = (e: any) => {

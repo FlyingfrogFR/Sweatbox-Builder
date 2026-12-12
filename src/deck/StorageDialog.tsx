@@ -30,6 +30,7 @@ export function StorageDialog({
   reason,
   result,
   detail,
+  showing,
   onFreeSpace,
   onRetry,
   onLater,
@@ -40,6 +41,8 @@ export function StorageDialog({
   result: string;
   /** the refusal's own name (navdata), for whoever has to look into it */
   detail?: string;
+  /** unread: NAVDATA shows navdata nonetheless (loaded at a start like this one) */
+  showing?: boolean;
   onFreeSpace: () => void;
   /** navdata: store it again; unread: reload the app */
   onRetry?: () => void;
@@ -129,16 +132,20 @@ export function StorageDialog({
         <div className="px-4 py-3.5 flex flex-col gap-3 text-[12px] text-tx3 leading-snug">
           {reason === "navdata" ? (
             <p>
-              The app's database refused the navdata just loaded — the disk may be nearly full, or
-              the webview lost its database. It stays in use until the app closes; after a restart
-              the navdata is the one stored before. Scenarios are saved as usual. Free disk space,
-              then TRY AGAIN; if it is refused again, restart the app and load the files again.
+              The app's database refused the navdata change just made — files loaded or cleared; the
+              disk may be nearly full, or the webview lost its database. What NAVDATA shows stays in
+              use until the app closes; after a restart the navdata is the one stored before.
+              Scenarios are saved as usual. Free disk space, then TRY AGAIN; if it is refused again,
+              restart the app and make the change again.
             </p>
           ) : reason === "unread" ? (
             <p>
-              The navdata kept in the app's database could not be read this time, so NAVDATA shows
-              none. It is still stored. RELOAD the app before you load navdata: a kind loaded now
-              would replace that kind of the stored navdata at the next start.
+              {showing
+                ? "The navdata kept in the app's database could not be read this time. What NAVDATA shows was loaded at a start like this one; the database's is still stored."
+                : "The navdata kept in the app's database could not be read this time, so NAVDATA shows none. It is still stored."}{" "}
+              RELOAD the app before you load or clear navdata: a kind loaded or cleared now replaces
+              that kind of the stored navdata at the next start. If this shows again after RELOAD,
+              restart the app.
             </p>
           ) : full ? (
             <p>
@@ -194,7 +201,13 @@ export function StorageDialog({
             ref={laterRef}
             className="dk-key dk-sm"
             onClick={onLater}
-            title="Close for now — the next refused save reopens this after a minute"
+            title={
+              reason === "navdata"
+                ? "Close — what NAVDATA shows stays in use until the app closes"
+                : reason === "unread"
+                  ? "Close — the stored navdata is read again at the next start"
+                  : "Close for now — the next refused save reopens this after a minute"
+            }
           >
             LATER
           </button>

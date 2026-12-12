@@ -220,8 +220,9 @@ describe("storage.ts with the navdata kept apart", () => {
   afterEach(() => resetStorageBackend());
 
   it("without IndexedDB (and no driver) the navdata stays in localStorage", async () => {
+    ls.setItem(KEYS.navDb, "1"); // (a database that held navdata, gone: said)
     await initStorage();
-    expect(navKeptApart()).toBe(false);
+    expect([navKeptApart(), navUnread()]).toEqual([false, true]);
     storage.set(KEYS.waypoints, [{ name: "OKABO" }]);
     expect(ls.getItem(KEYS.waypoints)).toBe('[{"name":"OKABO"}]');
     expect(storageUsage().navApart).toBe(false);
@@ -305,16 +306,28 @@ describe("storage.ts with the navdata kept apart", () => {
     expect([ls.getItem(KEYS.waypoints), storage.get(KEYS.waypoints)]).toEqual(["[1]", [1]]);
     expect(late.commits).toEqual([]);
   });
-  it("a start that falls back after the navdata moved says so; a start that reads it clears that", async () => {
+  it("the mark follows the lists the database holds; a start that falls back while it is set says so", async () => {
+    // an empty database: no mark
     await initStorage({ driver: memDriver() });
+    expect(ls.getItem(KEYS.navDb)).toBeNull();
+    storage.set(KEYS.waypoints, [1]);
+    await storageSettled();
     expect(ls.getItem(KEYS.navDb)).toBe("1");
-    expect(navUnread()).toBe(false);
+    // sb:meta alone is no navdata
+    storage.set(KEYS.navMeta, { sctAt: null });
+    storage.del(KEYS.waypoints);
+    await storageSettled();
+    expect(ls.getItem(KEYS.navDb)).toBeNull();
+    resetStorageBackend();
+    // a database holding lists: marked at the start
+    await initStorage({ driver: memDriver({ [KEYS.positions]: "[1]" }) });
+    expect([ls.getItem(KEYS.navDb), navUnread()]).toEqual(["1", false]);
     resetStorageBackend();
     const d = memDriver();
     d.hang = true;
     await initStorage({ driver: d, timeoutMs: 20 });
     expect([navKeptApart(), navUnread()]).toEqual([false, true]);
-    // (never moved: nothing to say)
+    // (no mark: nothing to say)
     resetStorageBackend();
     ls.removeItem(KEYS.navDb);
     const e = memDriver();
@@ -371,9 +384,28 @@ describe("storage.ts with the navdata kept apart", () => {
     ]);
     // (sb:meta's ESE fields went with the lists they spoke of)
     expect(JSON.parse(ese.get(KEYS.navMeta)!)).toEqual({ sctFiles: ["A.sct"], sctEnd: [1] });
-    // sb:meta alone, no lists (an earlier version's CLEAR of nothing): the database's kinds stay
+    // sb:meta alone, no lists and no CLEAR said: the database's kinds stay
     const metaOnly = mergeNavKinds(db, new Map([[KEYS.navMeta, "{}"]]));
     expect(Object.fromEntries(metaOnly)).toEqual(Object.fromEntries(db));
+    // a CLEAR where the database was not read (sctAt null, as every CLEAR writes): the
+    // sector data goes, its fields are localStorage's; the ESE data stays
+    const cleared = mergeNavKinds(db, new Map([[KEYS.navMeta, '{"sctAt":null,"sctFiles":[]}']]));
+    expect([cleared.has(KEYS.waypoints), cleared.get(KEYS.positions)]).toEqual([false, "[db-ese]"]);
+    expect(JSON.parse(cleared.get(KEYS.navMeta)!)).toEqual({
+      sctAt: null,
+      sctFiles: [],
+      eseFiles: ["A.ese"],
+      eseGen: 712,
+    });
+    // a field of no kind: localStorage's, the newer
+    const noKind = mergeNavKinds(
+      new Map([[KEYS.navMeta, '{"note":"db"}']]),
+      new Map([
+        [KEYS.waypoints, "[x]"],
+        [KEYS.navMeta, '{"note":"ls"}'],
+      ]),
+    );
+    expect(JSON.parse(noKind.get(KEYS.navMeta)!)).toEqual({ note: "ls" });
     // both kinds held: localStorage's, whole; a meta that does not parse counts as none
     const both = mergeNavKinds(
       db,
@@ -400,5 +432,8 @@ describe("storage.ts with the navdata kept apart", () => {
       [KEYS.navMeta]: '{"eseFiles":["A.ese"],"sctFiles":["B.sct"]}',
     });
     expect([ls.getItem(KEYS.waypoints), ls.getItem(KEYS.navMeta)]).toEqual([null, null]);
+    // and what the deck reads at once is the merged navdata, not localStorage's alone
+    expect([storage.raw(KEYS.positions), storage.raw(KEYS.waypoints)]).toEqual(["[ese]", "[sct]"]);
+    expect(storage.get(KEYS.navMeta)).toEqual({ eseFiles: ["A.ese"], sctFiles: ["B.sct"] });
   });
 });

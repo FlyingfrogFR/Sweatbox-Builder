@@ -121,14 +121,16 @@ export const storage = {
   },
 };
 
-/** Since the navdata first moved to IndexedDB (a localStorage key: a start that
+/** While the database holds navdata lists (a localStorage key: a start that
  *  cannot open the database knows there is navdata it could not read). */
 const NAV_DB_MARK = "sb:navdb";
-/** This start fell back to localStorage although navdata had moved to IndexedDB. */
+/** This start fell back to localStorage while the database held navdata lists. */
 let unread = false;
 
 const SCT_LISTS = ["sb:wpts", "sb:apts", "sb:rwy"];
 const ESE_LISTS = ["sb:pos", "sb:stars", "sb:copx", "sb:firbounds", "sb:gates"];
+const LIST_KEYS = new Set([...SCT_LISTS, ...ESE_LISTS]);
+/** Per kind: its lists, its sb:meta fields (the first one is when it was loaded). */
 const KIND_META: [string[], string[]][] = [
   [SCT_LISTS, ["sctAt", "sctFiles", "sctParts", "sctEnd"]],
   [ESE_LISTS, ["eseAt", "eseFiles", "eseParts", "eseEnd", "eseGen"]],
@@ -142,13 +144,17 @@ const parsed = (raw: string | undefined) => {
   }
 };
 /** What the navdata becomes when localStorage holds some at the start: kind by
- *  kind. A kind whose lists localStorage holds is localStorage's, lists and
- *  the sb:meta fields that speak of them; a kind it does not hold stays the
- *  database's — a sector file loaded where the database was not read (or by
- *  an earlier version) does not take the ESE data with it. */
+ *  kind. A kind whose lists localStorage holds, or that it says was cleared
+ *  (every CLEAR since 7.14 writes sctAt / eseAt null), is localStorage's: its
+ *  lists and the sb:meta fields that speak of them. A kind it does not hold
+ *  stays the database's — a sector file loaded where the database was not
+ *  read (or by an earlier version) does not take the ESE data with it. */
 export function mergeNavKinds(stored: Map<string, string>, old: Map<string, string>) {
   const next = new Map(stored);
-  const held = KIND_META.filter(([lists]) => lists.some((k) => old.has(k)));
+  const now = parsed(old.get(KEYS_NAV.navMeta));
+  const held = KIND_META.filter(
+    ([lists, fields]) => lists.some((k) => old.has(k)) || now[fields[0]] === null,
+  );
   for (const [lists] of held)
     for (const k of lists) {
       const v = old.get(k);
@@ -156,7 +162,6 @@ export function mergeNavKinds(stored: Map<string, string>, old: Map<string, stri
     }
   if (old.has(KEYS_NAV.navMeta) || held.length) {
     const was = parsed(stored.get(KEYS_NAV.navMeta));
-    const now = parsed(old.get(KEYS_NAV.navMeta));
     const kindFields = new Set(KIND_META.flatMap(([, f]) => f));
     const meta: any = { ...was };
     // (fields of no kind: localStorage's, the newer)
@@ -183,10 +188,21 @@ export async function initStorage(opts: { driver?: KvDriver; timeoutMs?: number 
       unread = localStorage.getItem(NAV_DB_MARK) !== null;
     } catch {}
   };
+  /** the mark follows what the database holds: navdata lists, or none */
+  const mark = (keys: string[]) => {
+    try {
+      if (keys.some((k) => LIST_KEYS.has(k))) localStorage.setItem(NAV_DB_MARK, "1");
+      else localStorage.removeItem(NAV_DB_MARK);
+    } catch {}
+  };
   if (!opts.driver && typeof indexedDB === "undefined") return fellBack();
   try {
-    const store = createNavStore(opts.driver || idbDriver(), NAVDATA_KEYS, (k, e) =>
-      failed(k, e, true),
+    const store = createNavStore(
+      opts.driver || idbDriver(),
+      NAVDATA_KEYS,
+      (k, e) => failed(k, e, true),
+      undefined,
+      mark,
     );
     let legacy: any = null;
     try {
@@ -215,9 +231,6 @@ export async function initStorage(opts: { driver?: KvDriver; timeoutMs?: number 
     }
     nav = store;
     unread = false;
-    try {
-      localStorage.setItem(NAV_DB_MARK, "1");
-    } catch {}
     // (asked, not required: the webview may then keep it under disk pressure)
     try {
       (navigator as any)?.storage?.persist?.().catch?.(() => {});
@@ -351,7 +364,7 @@ export const KEYS = {
   // (7.15.0). Not navdata: navdata.json does not carry it and a navdata load
   // or CLEAR leaves it alone.
   perf: "sb:perf",
-  // Set once the navdata has moved to IndexedDB (7.16.0; initStorage).
+  // Set while IndexedDB holds navdata lists (7.16.0; initStorage).
   navDb: "sb:navdb",
 };
 
