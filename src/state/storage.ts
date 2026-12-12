@@ -186,6 +186,10 @@ export const KEYS = {
   // PREVIEW's MAPS menu: per map unit, the maps switched on or off against
   // their default (7.15.0).
   previewMaps: "sb:previewmaps",
+  // EuroScope's AircraftPerformance.txt, parsed (perf.ts): { at, name, table }
+  // (7.15.0). Not navdata: navdata.json does not carry it and a navdata load
+  // or CLEAR leaves it alone.
+  perf: "sb:perf",
 };
 
 // Persist a value to localStorage and (optionally) mirror to a side effect.

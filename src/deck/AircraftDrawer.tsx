@@ -317,7 +317,7 @@ export function AircraftDrawer({ aircraft, waypoints, onSave, onCancel, onDelete
             />
           </div>
         </div>
-        <div className="grid grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-4 gap-2.5">
           <div>
             <label className={LB}>Alt (ft)</label>
             <input
@@ -334,6 +334,17 @@ export function AircraftDrawer({ aircraft, waypoints, onSave, onCancel, onDelete
               className={IP}
               value={a.gs}
               onChange={(e) => update("gs", +e.target.value)}
+            />
+          </div>
+          <div title="The TAS this flight plan files. Empty = the loaded performance file's cruise TAS for the type at its cruise level, 420 kt when there is none.">
+            <label className={LB}>Filed TAS</label>
+            <input
+              type="number"
+              className={IP}
+              value={a.tas ?? ""}
+              onChange={(e) => update("tas", e.target.value === "" ? "" : +e.target.value)}
+              placeholder="auto"
+              data-drawer-tas
             />
           </div>
           <div>

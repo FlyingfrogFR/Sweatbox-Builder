@@ -27,6 +27,7 @@ import {
 import { setStars } from "../core/stars";
 import { setRampConfig } from "../core/ramp";
 import { generateSweatbox } from "../core/generateSweatbox";
+import { iasVariationOf, type PerfTable } from "../core/perf";
 import { generateFromRule, claimKey } from "../core/generateFromRule";
 import { buildExportName, saveTextFile } from "../io/fileSave";
 import { sortByStart } from "../state/aircraft";
@@ -187,6 +188,8 @@ export default function DeckApp() {
   const [poolAirac, setPoolAirac] = useState("");
   const [rampAgent, setRampAgent] = useState<any>({});
   const [rampConfig, setRampConfigState] = useState<any>(null);
+  // EuroScope's AircraftPerformance.txt, parsed: the speed block of EXPORT (perf.ts)
+  const [perf, setPerf] = useState<{ at: number; name: string; table: PerfTable } | null>(null);
   const [pool, setPool] = useState<any[]>([]);
   // The pool as of the latest change, for handlers that must read AND return
   // (a functional setState can't hand its result back to the caller).
@@ -274,6 +277,7 @@ export default function DeckApp() {
     g(KEYS.navAirac, setNavAirac);
     g(KEYS.poolAirac, setPoolAirac);
     g(KEYS.rampAgent, setRampAgent);
+    g(KEYS.perf, setPerf);
     const rc = storage.get(KEYS.rampConfig);
     if (rc) {
       setRampConfigState(rc);
@@ -342,6 +346,7 @@ export default function DeckApp() {
   usePersist(poolAirac, KEYS.poolAirac, loaded);
   usePersist(rampAgent, KEYS.rampAgent, loaded);
   usePersist(rampConfig, KEYS.rampConfig, loaded, (v) => setRampConfig(v));
+  usePersist(perf, KEYS.perf, loaded);
   useEffect(() => {
     if (!loaded) return;
     setStars(stars);
@@ -759,10 +764,41 @@ export default function DeckApp() {
   );
   const deferredScenario = useDeferredValue(genInput);
   const deferredPP = useDeferredValue(initPseudoPilotFor(exportSettings));
+  // The speed block: the loaded performance table and the scenario's two
+  // switches. Without them the file is the one 7.14.0 wrote.
+  const perfTable = perf?.table || null;
+  const iasVariation = iasVariationOf(scenario.iasVariation);
+  const icaoEquipment = scenario.icaoEquipment === true;
   const output = useMemo(
-    () => generateSweatbox(deferredScenario, waypoints, { initPseudoPilot: deferredPP }),
-    [deferredScenario, waypoints, deferredPP],
+    () =>
+      generateSweatbox(deferredScenario, waypoints, {
+        initPseudoPilot: deferredPP,
+        perf: perfTable,
+        iasVariation,
+        icaoEquipment,
+      }),
+    [deferredScenario, waypoints, deferredPP, perfTable, iasVariation, icaoEquipment],
   );
+  // For the plate: how many aircraft types the scenario flies, and which of
+  // them the loaded table lacks (they file 420 kt unless they carry a TAS).
+  const perfCover = useMemo(() => {
+    const types = [
+      ...new Set(
+        (scenario.aircraft || [])
+          .map((a: any) =>
+            String(a?.type ?? "")
+              .trim()
+              .toUpperCase(),
+          )
+          .filter(Boolean),
+      ),
+    ].sort() as string[];
+    return {
+      loaded: !!perfTable,
+      types: types.length,
+      missing: perfTable ? types.filter((t) => !perfTable[t]) : [],
+    };
+  }, [scenario.aircraft, perfTable]);
 
   const tokens = exportSettings;
   const scnName = useMemo(() => buildExportName(tokens, "scenario"), [tokens]);
@@ -1070,6 +1106,9 @@ export default function DeckApp() {
               setRampAgent({});
               setRampConfigState(null);
             }}
+            perf={perf}
+            onLoadPerf={setPerf}
+            onResetPerf={() => setPerf(null)}
           />
           <FplnPoolTray
             open={tray === "pool"}
@@ -1227,6 +1266,11 @@ export default function DeckApp() {
         setPpList={(v: string) => setExport({ ppList: v })}
         ppCustom={exportSettings.ppCustom}
         setPpCustom={(v: string) => setExport({ ppCustom: v })}
+        iasVariation={iasVariation}
+        setIasVariation={(v: number | null) => setScenario((s: any) => ({ ...s, iasVariation: v }))}
+        icaoEquipment={icaoEquipment}
+        setIcaoEquipment={(v: boolean) => setScenario((s: any) => ({ ...s, icaoEquipment: v }))}
+        perfCover={perfCover}
         lastExport={lastExport}
         breathe={breathe}
         onOpenTray={openTray}
@@ -1270,6 +1314,7 @@ export default function DeckApp() {
               [KEYS.firBounds]: () => firBounds,
               [KEYS.gates]: () => gates,
               [KEYS.navMeta]: () => navMeta,
+              [KEYS.perf]: () => perf,
             };
             const failed: string[] = [];
             if (!slots.writeSlot(slotNameRef.current, scenarioRef.current))

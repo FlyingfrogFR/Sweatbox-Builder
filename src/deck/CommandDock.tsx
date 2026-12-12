@@ -6,6 +6,7 @@
 // that either ships the .scn or takes you to what's missing.
 import { useState, useRef, useEffect, useCallback } from "react";
 import { DeckKey, Latch, Cluster } from "./ui";
+import { iasVariationOf } from "../core/perf";
 
 const Divider = () => <div className="w-px self-stretch bg-bd1 my-0.5" />;
 
@@ -43,6 +44,11 @@ export function CommandDock({
   setPpList,
   ppCustom,
   setPpCustom,
+  iasVariation,
+  setIasVariation,
+  icaoEquipment,
+  setIcaoEquipment,
+  perfCover,
   lastExport,
   breathe,
   onOpenTray,
@@ -355,6 +361,60 @@ export function CommandDock({
                   className={`${ip} w-[180px]`}
                 />
               ))}
+          </div>
+          {/* speed block (perf.ts): what EuroScope's simulator reads besides the route */}
+          <div className="border-t border-bd1 pt-2.5 flex flex-col gap-2" data-plate-speeds>
+            <div className="text-[9.5px] font-bold tracking-[0.1em] text-tx8 select-none">
+              SPEEDS IN THE FILE
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[9.5px] font-bold tracking-[0.1em] text-tx7 w-[92px] select-none">
+                IAS VARIATION
+              </span>
+              <Latch
+                on={iasVariation !== null}
+                onClick={() => setIasVariation(iasVariation === null ? 0 : null)}
+                title="Writes IASVARIATION for every aircraft. Without it EuroScope gives each aircraft a random speed offset (about 12 kt IAS for a jet); a scripted scenario wants 0."
+              >
+                {iasVariation === null ? "EUROSCOPE'S" : "SET"}
+              </Latch>
+              {iasVariation !== null && (
+                <input
+                  type="number"
+                  min={0}
+                  max={20}
+                  step={1}
+                  value={iasVariation}
+                  onChange={(e) => setIasVariation(iasVariationOf(e.target.value) ?? 0)}
+                  aria-label="IAS variation, 0 to 20"
+                  className={`${ip} w-[58px]`}
+                  data-plate-iasvar
+                />
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-[9.5px] font-bold tracking-[0.1em] text-tx7 w-[92px] select-none">
+                EQUIPMENT
+              </span>
+              <Latch
+                on={icaoEquipment}
+                onClick={() => setIcaoEquipment(!icaoEquipment)}
+                title="Writes every aircraft type in ICAO form: B738/M-SDE3FGHIJ1RWY/LB1. A EuroScope set to ICAO equipment reads RVSM from the W and 8.33 kHz from the Y. Off = the bare type, which shows as not RVSM capable."
+              >
+                {icaoEquipment ? "ICAO · RVSM" : "BARE TYPE"}
+              </Latch>
+            </div>
+            {perfCover && (
+              <p className="text-[10px] text-tx7" data-plate-perf>
+                {!perfCover.loaded
+                  ? "No performance file loaded in SETUP: every flight plan files 420 kt and the file carries no aircraft performance."
+                  : !perfCover.types
+                    ? "Performance file loaded: the types of the scenario's aircraft will be written."
+                    : !perfCover.missing.length
+                      ? `Performance and filed TAS written for all ${perfCover.types} ${perfCover.types === 1 ? "type" : "types"} of this scenario.`
+                      : `Performance and filed TAS for ${perfCover.types - perfCover.missing.length} of ${perfCover.types} types — not in the loaded file: ${perfCover.missing.join(", ")} (420 kt).`}
+              </p>
+            )}
           </div>
         </div>
       )}

@@ -16,6 +16,7 @@ import { DeckKey, HoldKey, Latch } from "./ui";
 import { parseSectorFile } from "../parsers/sct";
 import { parseESE } from "../parsers/ese";
 import { parseRampAgent } from "../core/ramp";
+import { parsePerformance } from "../core/perf";
 import { downloadJsonBundle, readJsonFile, readTextFile } from "../io/bundles";
 import { wrongKindMessage } from "../state/bundleKind";
 import { storage, storageUsage, KEYS } from "../state/storage";
@@ -250,6 +251,9 @@ export function NavdataSection({
   onLoadRampAgent,
   onLoadRampConfig,
   onResetRampAgent,
+  perf,
+  onLoadPerf,
+  onResetPerf,
   toast,
 }: any) {
   const [airacInput, setAiracInput] = useState(airac || "");
@@ -798,6 +802,26 @@ export function NavdataSection({
       failCount && !airportCount ? "err" : "ok",
     );
   }
+  /** EuroScope's AircraftPerformance.txt: kept parsed, for EXPORT's speed block (perf.ts). */
+  async function loadPerf(files: File[]) {
+    const file = files[0];
+    if (!file) return;
+    try {
+      const table = parsePerformance(await readTextFile(file));
+      const types = Object.keys(table).length;
+      if (!types) {
+        toast(
+          `<b>${esc(file.name)}</b> holds no PERFAC / PERFLINE blocks — is it AircraftPerformance.txt?`,
+          "warn",
+        );
+        return;
+      }
+      onLoadPerf({ at: Date.now(), name: file.name, table });
+      toast(`<b>${esc(file.name)}</b> — performance of ${plural(types, "aircraft type")}`, "ok");
+    } catch (err: any) {
+      toast(`${esc(file.name)} could not be read (${esc(err?.message || err)})`, "err");
+    }
+  }
   async function importNavBundle(e: any) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -936,6 +960,17 @@ export function NavdataSection({
           fall back to WTC values.
         </div>
       )}
+      <SourceCard
+        title="Aircraft performance (optional)"
+        hint="EuroScope's AircraftPerformance.txt — EXPORT then writes the performance of every type the scenario flies and files each flight's cruise TAS. Drop the file here."
+        accept=".txt,text/plain"
+        loadLabel="LOAD PERFORMANCE"
+        loaded={!!perf?.table}
+        summary={`${plural(Object.keys(perf?.table || {}).length, "type")} · ${perf?.name || ""}`}
+        parsedAt={fmtTs(perf?.at)}
+        onFile={loadPerf}
+        onClear={onResetPerf}
+      />
 
       {/* ===== counts ===== */}
       <div className="grid grid-cols-4 lg:grid-cols-8 gap-2">
