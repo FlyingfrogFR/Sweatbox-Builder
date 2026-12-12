@@ -133,8 +133,8 @@ const files = (meta) => JSON.parse(meta || "{}");
   await d.dialog.locator('button:has-text("TRY AGAIN")').click(); await d.page.waitForTimeout(800);
   s = await d.db();
   check((await d.dialog.textContent()).includes("Refused again") && files(s["sb:meta"]).sctFiles?.join() === "SMALL.sct" && JSON.parse(s["sb:wpts"]).length === 20, "TRY AGAIN: refused again; the database's sb:meta still names SMALL.sct over its 20 fixes");
-  await d.dialog.locator('button:has-text("LATER")').click();
-  // the disk freed, then FREE SPACE: the navdata goes in, and NAVDATA NOT STORED has nothing left to say
+  // NAVDATA NOT STORED left open; the disk freed, a localStorage refusal on top, then FREE
+  // SPACE: the navdata goes in, and NAVDATA NOT STORED has nothing left to say
   await d.page.evaluate(() => localStorage.setItem("sb:snap:Keep", JSON.stringify([{ at: 1, label: "x", aircraft: [] }])));
   await d.setQuota(200 * 1024 * 1024);
   await d.refuseLs(); await d.page.waitForTimeout(400);
