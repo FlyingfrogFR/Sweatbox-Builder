@@ -27,7 +27,7 @@ import {
 import { setStars } from "../core/stars";
 import { setRampConfig } from "../core/ramp";
 import { generateSweatbox } from "../core/generateSweatbox";
-import { iasVariationOf, type PerfTable } from "../core/perf";
+import { iasVariationOf, perfCover as perfCoverOf, type PerfTable } from "../core/perf";
 import { generateFromRule, claimKey } from "../core/generateFromRule";
 import { buildExportName, saveTextFile } from "../io/fileSave";
 import { sortByStart } from "../state/aircraft";
@@ -779,26 +779,12 @@ export default function DeckApp() {
       }),
     [deferredScenario, waypoints, deferredPP, perfTable, iasVariation, icaoEquipment],
   );
-  // For the plate: how many aircraft types the scenario flies, and which of
-  // them the loaded table lacks (they file 420 kt unless they carry a TAS).
-  const perfCover = useMemo(() => {
-    const types = [
-      ...new Set(
-        (scenario.aircraft || [])
-          .map((a: any) =>
-            String(a?.type ?? "")
-              .trim()
-              .toUpperCase(),
-          )
-          .filter(Boolean),
-      ),
-    ].sort() as string[];
-    return {
-      loaded: !!perfTable,
-      types: types.length,
-      missing: perfTable ? types.filter((t) => !perfTable[t]) : [],
-    };
-  }, [scenario.aircraft, perfTable]);
+  // For the plate: the types the scenario flies, those the loaded table lacks,
+  // and those of which an aircraft files 420 kt (perf.ts perfCover).
+  const perfCover = useMemo(
+    () => perfCoverOf(scenario.aircraft || [], perfTable),
+    [scenario.aircraft, perfTable],
+  );
 
   const tokens = exportSettings;
   const scnName = useMemo(() => buildExportName(tokens, "scenario"), [tokens]);
@@ -1353,7 +1339,7 @@ export default function DeckApp() {
                   if (choice && !Object.keys(choice).length) storage.del(k);
                   else if (choice && !storage.set(k, choice)) failed.push("previewmaps");
                 } else if (live[k] && !storage.set(k, live[k]()))
-                  failed.push(k.replace(/^sb:/, ""));
+                  failed.push(k === KEYS.perf ? "the performance table" : k.replace(/^sb:/, ""));
               } else if (!navTried) {
                 navTried = true;
                 retryNav();

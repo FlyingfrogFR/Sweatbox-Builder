@@ -62,6 +62,15 @@ export function StorageDialog({
     ],
     ["Navdata (SCT / ESE)", usage.navdata, "needed"],
     ["Flight-plan pool", usage.pool, ""],
+    ...(usage.perf
+      ? [
+          ["Aircraft performance", usage.perf, "hold CLEAR in SETUP → NAVDATA"] as [
+            string,
+            number,
+            string,
+          ],
+        ]
+      : []),
     ["Other", usage.other, "preferences, tokens"],
   ];
 

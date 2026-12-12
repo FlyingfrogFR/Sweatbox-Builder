@@ -174,6 +174,11 @@ describe("storageUsage — what the dialog shows", () => {
     storage.set(KEYS.waypoints, [{ name: "OKABO", lat: 1, lon: 2 }]);
     storage.set(KEYS.pool, [{ callsign: "AFR1" }]);
     storage.set(KEYS.ghToken, "github_pat_x");
+    storage.set(KEYS.perf, {
+      at: 1,
+      name: "AircraftPerformance.txt",
+      table: { B738: ["PERFAC:B738"] },
+    });
     const u = storageUsage();
     expect(u.slots).toBe(2);
     expect(u.snapshotKeys).toBe(1);
@@ -181,8 +186,9 @@ describe("storageUsage — what the dialog shows", () => {
     expect(u.snapshots).toBeGreaterThan(0);
     expect(u.navdata).toBeGreaterThan(0);
     expect(u.pool).toBeGreaterThan(0);
+    expect(u.perf).toBe(JSON.stringify(storage.get(KEYS.perf)).length + KEYS.perf.length);
     expect(u.other).toBeGreaterThan(0); // list, meta, token
-    expect(u.total).toBe(u.scenarios + u.snapshots + u.navdata + u.pool + u.other);
+    expect(u.total).toBe(u.scenarios + u.snapshots + u.navdata + u.pool + u.perf + u.other);
     expect(u.total).toBe(ls._used());
   });
 });

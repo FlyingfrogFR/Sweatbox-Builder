@@ -61,12 +61,20 @@ export function tasOfIas(ias: number, altFt: number) {
   return a * Math.sqrt(5 * (Math.pow(qc / p + 1, 2 / 7) - 1));
 }
 
-const key = (type: any) =>
-  String(type ?? "")
-    .trim()
-    .toUpperCase();
+/** The type a field names: its first part that looks like a designator, so
+ *  "b77w", " B738 " and "B738/L" (a suffix typed with the type) are B77W and
+ *  B738; anything else as it is, upper-cased. */
+export const perfType = (type: any): string => {
+  const parts = String(type ?? "")
+    .split("/")
+    .map((p) => p.trim().toUpperCase());
+  return parts.find((p) => /^[A-Z0-9]{2,4}$/.test(p)) ?? parts.join("/");
+};
+const key = perfType;
 
-/** Cruise TAS (kt) of this type at this altitude (ft), or null when the table lacks the type.
+/** Cruise TAS (kt) of this type at this altitude (ft), or null: the table lacks the type,
+ *  the altitude is not a number, or the row gives no cruise speed or under 40 kt (the public
+ *  file's rows for some light types).
  *  Row = the highest one at or below the altitude, the lowest row when under all of them. */
 export function perfCruiseTas(perf: PerfTable | null | undefined, type: any, altFt: any) {
   const block = perf?.[key(type)];
@@ -89,11 +97,36 @@ export function perfLinesFor(perf: PerfTable | null | undefined, types: any[]): 
   return want.flatMap((t) => perf[t]);
 }
 
+/** The aircraft's own TAS (drawer: Filed TAS) when a flight plan can file it: 40–999 kt. */
+export function ownTas(a: any): number | null {
+  const own = a?.tas === "" || a?.tas == null ? NaN : +a.tas;
+  return Number.isFinite(own) && own >= 40 && own <= 999 ? Math.round(own) : null;
+}
+
 /** The TAS a flight plan files: the aircraft's own `tas`, else the table at its cruise level, else 420. */
 export function filedTas(a: any, perf?: PerfTable | null): number {
-  const own = a?.tas === "" || a?.tas == null ? NaN : +a.tas;
-  if (Number.isFinite(own) && own >= 40 && own <= 999) return Math.round(own);
-  return perfCruiseTas(perf, a?.type, a?.cruiseAlt) ?? 420;
+  return ownTas(a) ?? perfCruiseTas(perf, a?.type, a?.cruiseAlt) ?? 420;
+}
+
+/** What the file says of the scenario's speeds, for the plate: the types it flies, those the
+ *  table lacks (no block), those of which an aircraft files 420 kt (no own TAS, and the table
+ *  lacks the type or gives no cruise speed at its level), and how many aircraft file their
+ *  own TAS. */
+export function perfCover(aircraft: any[], perf: PerfTable | null | undefined) {
+  const list = (aircraft || []).filter((a) => a && String(a.type ?? "").trim());
+  const types = [...new Set(list.map((a) => key(a.type)))].sort();
+  const at420 = new Set<string>();
+  for (const a of list)
+    if (ownTas(a) === null && perfCruiseTas(perf, a.type, a.cruiseAlt) === null)
+      at420.add(key(a.type));
+  return {
+    loaded: !!perf,
+    types: types.length,
+    aircraft: list.length,
+    own: list.filter((a) => ownTas(a) !== null).length,
+    missing: perf ? types.filter((t) => !perf[t]) : [],
+    at420: types.filter((t) => at420.has(t)),
+  };
 }
 
 /** IASVARIATION value: a whole number 0–20, or null for "write no line". */
@@ -102,13 +135,39 @@ export function iasVariationOf(v: any): number | null {
   return Math.min(20, Math.max(0, Math.round(+v)));
 }
 
+/** The plate's line about perfCover. */
+export function perfCoverText(c: ReturnType<typeof perfCover>): string {
+  const none = "No performance file loaded in SETUP: the file carries no aircraft performance";
+  if (!c.loaded) {
+    if (!c.own)
+      return "No performance file loaded in SETUP: every flight plan files 420 kt and the file carries no aircraft performance.";
+    if (c.own === c.aircraft) return `${none}; every flight plan files its own TAS.`;
+    return `${none}; ${c.own === 1 ? "1 flight plan files its" : `${c.own} flight plans file their`} own TAS, the others 420 kt.`;
+  }
+  if (!c.types)
+    return "Performance file loaded: the types of the scenario's aircraft will be written.";
+  const all = c.types === 1 ? "the one type" : `all ${c.types} types`;
+  const low = c.at420.filter((t) => !c.missing.includes(t));
+  if (!c.missing.length && !low.length)
+    return `Performance and filed TAS written for ${all} of this scenario.`;
+  const blocks = c.missing.length
+    ? `Performance for ${c.types - c.missing.length} of ${c.types} ${c.types === 1 ? "type" : "types"} — not in the loaded file: ${c.missing.map((t) => (c.at420.includes(t) ? `${t} (420 kt)` : t)).join(", ")}.`
+    : `Performance written for ${all}.`;
+  return low.length
+    ? `${blocks} No cruise speed in the table at their level, filed at 420 kt: ${low.join(", ")}.`
+    : blocks;
+}
+
 /**
  * Aircraft field of the $FP line: the bare type, or — only for `icao === true`
  * — the ICAO form TYPE/WTC-EQUIPMENT/SURVEILLANCE (B738/M-SDE3FGHIJ1RWY/LB1).
  * A EuroScope set to ICAO equipment reads RVSM from the W between the dash and
- * the slash; a type the wake table does not know is written M.
+ * the slash; a type the wake table does not know is written M. The ICAO form
+ * writes the type as perfType reads it (upper case, without a suffix typed with it).
  */
 export function aircraftField(type: any, icao?: unknown): string {
-  const t = String(type ?? "");
-  return icao === true ? `${t}/${wtcOf(t) ?? "M"}-${ICAO_EQUIPMENT}` : t;
+  if (icao !== true) return String(type ?? "");
+  // the type as the readers take it: "b77w " or "B738/L" would put the suffix first
+  const t = perfType(type);
+  return `${t}/${wtcOf(t) ?? "M"}-${ICAO_EQUIPMENT}`;
 }

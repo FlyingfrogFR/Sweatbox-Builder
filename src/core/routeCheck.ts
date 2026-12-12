@@ -556,16 +556,17 @@ export function routeCheckTitle(r: RouteCheckResult, ctx: RouteCheckCtx): string
 // ------------------------------------------------------------ FPL text ---
 // Item 9's wake category, ICAO Doc 8643 — its own table: the app's TYPE_CATS
 // groups types for traffic generation (B748 with the A380, no GA designators).
-// The heavies are every H designator of Doc 8643 that the app can meet,
-// military ones included: the export writes the aircraft field in ICAO form
-// (perf.ts aircraftField), where an A339 or an A400 written M would be wrong.
+// The heavies are the H designators of Doc 8643 a sweatbox can meet — every
+// one the public AircraftPerformance.txt defines — military ones included:
+// the export writes the aircraft field in ICAO form (perf.ts aircraftField),
+// where an A339 or an A400 written M would be wrong.
 const WTC_J = new Set(["A388"]);
 // prettier-ignore
 const WTC_H = new Set([
   ...TYPE_CATS.H.types,
-  "A30B", "A310", "A337", "A338", "A339", "A342", "A3ST", "A400",
-  "A124", "A225", "AN22",
-  "B703", "B748", "B74D", "B74R", "BLCF", "BSCA", "B778", "B52",
+  "A30B", "A310", "A337", "A338", "A339", "A342", "A358", "A3ST", "A400",
+  "A124", "A225", "AN22", "AN70",
+  "B703", "B748", "B74D", "B74R", "BLCF", "BSCA", "B778", "B52", "B1", "B2",
   "DC10", "DC85", "DC86", "DC87",
   "L101", "C5", "C5M", "C141",
   "C17", "C135", "K35R", "K35E", "E3CF", "E3TF", "E6", "E767", "R135",

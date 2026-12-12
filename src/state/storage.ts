@@ -23,6 +23,7 @@ const KEYS_NAV = {
   gates: "sb:gates",
   navMeta: "sb:meta",
   pool: "sb:pool",
+  perf: "sb:perf",
 };
 
 type FailureListener = (key: string, error: unknown) => void;
@@ -113,6 +114,7 @@ export type StorageUsage = {
   scenarios: number;
   snapshots: number;
   pool: number;
+  perf: number; // the aircraft performance table (SETUP → NAVDATA)
   other: number;
   slots: number; // number of saved scenarios
   snapshotKeys: number; // slots that have a REWIND ring
@@ -137,6 +139,7 @@ export function storageUsage(): StorageUsage {
     scenarios: 0,
     snapshots: 0,
     pool: 0,
+    perf: 0,
     other: 0,
     slots: 0,
     snapshotKeys: 0,
@@ -152,6 +155,7 @@ export function storageUsage(): StorageUsage {
       u.snapshotKeys++;
     } else if (NAVDATA_KEYS.has(k)) u.navdata += n;
     else if (k === KEYS_NAV.pool) u.pool += n;
+    else if (k === KEYS_NAV.perf) u.perf += n;
     else u.other += n;
   }
   return u;

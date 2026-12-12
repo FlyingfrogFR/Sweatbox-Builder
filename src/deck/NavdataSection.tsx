@@ -111,6 +111,8 @@ function SourceCard({
   pastePlaceholder,
   multiple = false,
   loadLabel,
+  // a load key with no PASTE beside it is a lone action: neutral (TONES.md rule 2)
+  loadTone = "cy",
 }: any) {
   const inputRef = useRef<HTMLInputElement>(null);
   const [over, setOver] = useState(false);
@@ -148,7 +150,7 @@ function SourceCard({
             {title}
           </span>
           <div className="flex items-center gap-1.5 flex-none">
-            <DeckKey size="sm" tone="cy" onClick={() => inputRef.current?.click()}>
+            <DeckKey size="sm" tone={loadTone} onClick={() => inputRef.current?.click()}>
               <Icon name="upload" size={12} />
               {loadLabel}
             </DeckKey>
@@ -965,6 +967,7 @@ export function NavdataSection({
         hint="EuroScope's AircraftPerformance.txt — EXPORT then writes the performance of every type the scenario flies and files each flight's cruise TAS. Drop the file here."
         accept=".txt,text/plain"
         loadLabel="LOAD PERFORMANCE"
+        loadTone={null}
         loaded={!!perf?.table}
         summary={`${plural(Object.keys(perf?.table || {}).length, "type")} · ${perf?.name || ""}`}
         parsedAt={fmtTs(perf?.at)}

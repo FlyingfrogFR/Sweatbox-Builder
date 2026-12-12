@@ -6,7 +6,7 @@
 // that either ships the .scn or takes you to what's missing.
 import { useState, useRef, useEffect, useCallback } from "react";
 import { DeckKey, Latch, Cluster } from "./ui";
-import { iasVariationOf } from "../core/perf";
+import { iasVariationOf, perfCoverText } from "../core/perf";
 
 const Divider = () => <div className="w-px self-stretch bg-bd1 my-0.5" />;
 
@@ -56,6 +56,9 @@ export function CommandDock({
   toast,
 }: any) {
   const [popOpen, setPopOpen] = useState(false);
+  // IAS VARIATION as typed while the field has focus ("-", "1e" on the way to a
+  // number); what is stored is the number it makes, shown once the field is left
+  const [ivText, setIvText] = useState<string | null>(null);
 
   const popRef = useRef<HTMLDivElement>(null);
   const plateRef = useRef<HTMLButtonElement>(null);
@@ -384,8 +387,14 @@ export function CommandDock({
                   min={0}
                   max={20}
                   step={1}
-                  value={iasVariation}
-                  onChange={(e) => setIasVariation(iasVariationOf(e.target.value) ?? 0)}
+                  value={ivText ?? iasVariation}
+                  onFocus={() => setIvText(String(iasVariation))}
+                  onBlur={() => setIvText(null)}
+                  onChange={(e) => {
+                    setIvText(e.target.value);
+                    if (!e.target.validity.badInput)
+                      setIasVariation(iasVariationOf(e.target.value) ?? 0);
+                  }}
                   aria-label="IAS variation, 0 to 20"
                   className={`${ip} w-[58px]`}
                   data-plate-iasvar
@@ -406,13 +415,7 @@ export function CommandDock({
             </div>
             {perfCover && (
               <p className="text-[10px] text-tx7" data-plate-perf>
-                {!perfCover.loaded
-                  ? "No performance file loaded in SETUP: every flight plan files 420 kt and the file carries no aircraft performance."
-                  : !perfCover.types
-                    ? "Performance file loaded: the types of the scenario's aircraft will be written."
-                    : !perfCover.missing.length
-                      ? `Performance and filed TAS written for all ${perfCover.types} ${perfCover.types === 1 ? "type" : "types"} of this scenario.`
-                      : `Performance and filed TAS for ${perfCover.types - perfCover.missing.length} of ${perfCover.types} types — not in the loaded file: ${perfCover.missing.join(", ")} (420 kt).`}
+                {perfCoverText(perfCover)}
               </p>
             )}
           </div>
