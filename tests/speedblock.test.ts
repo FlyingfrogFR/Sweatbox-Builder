@@ -257,17 +257,19 @@ describe("filedTas, iasVariationOf, aircraftField", () => {
     expect(aircraftField("H/B744/L", true)).toBe("B744/H-SDE3FGHIJ1RWY/LB1");
     expect(aircraftField(" b77w ", false)).toBe(" b77w ");
     expect(aircraftField("B738/L")).toBe("B738/L");
+    expect(aircraftField("10/B738", true)).toBe("B738/M-SDE3FGHIJ1RWY/LB1");
+    // no designator in it: as it is, with the ICAO form asked or not
+    expect(aircraftField("B77W-300ER", true)).toBe("B77W-300ER");
+    expect(aircraftField("738", true)).toBe("738");
+    // an aircraft without a type, as 7.14.0 wrote it
+    expect([aircraftField(undefined), aircraftField(null, false)]).toEqual(["undefined", "null"]);
   });
   it("perfType: the first part of a field that looks like a designator", () => {
-    expect(["B738", " b77w ", "B738/L", "H/B744/L", "C5", "", "TOOLONG"].map(perfType)).toEqual([
-      "B738",
-      "B77W",
-      "B738",
-      "B744",
-      "C5",
-      "",
-      "TOOLONG",
-    ]);
+    expect(
+      ["B738", " b77w ", "B738/L", "H/B744/L", "10/B738", "C5", "", "TOOLONG", "B77W-300ER"].map(
+        perfType,
+      ),
+    ).toEqual(["B738", "B77W", "B738", "B744", "B738", "C5", "", "TOOLONG", "B77W-300ER"]);
   });
 });
 
@@ -319,11 +321,22 @@ describe("perfCover — what the plate says of the speeds", () => {
     expect(perfCover([ac("B738"), ac(""), null], TABLE)).toEqual({
       loaded: true,
       types: 1,
-      aircraft: 1,
+      aircraft: 2,
       own: 0,
       missing: [],
       at420: [],
+      untyped420: 1,
     });
+    // a flight plan without a type: 420 kt, unless its own TAS — said either way
+    expect(say([ac("B738"), ac("")], TABLE)).toBe(
+      "Performance and filed TAS written for the one type of this scenario. A flight plan without a type files 420 kt.",
+    );
+    expect(say([ac("B738"), ac("", 36000, 450)], TABLE)).toBe(
+      "Performance and filed TAS written for the one type of this scenario.",
+    );
+    expect(say([ac("B738"), ac("", 36000, 450)], null)).toBe(
+      "No performance file loaded in SETUP: the file carries no aircraft performance; 1 flight plan files its own TAS, the others 420 kt.",
+    );
   });
 });
 

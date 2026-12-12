@@ -59,6 +59,12 @@ export function CommandDock({
   // IAS VARIATION as typed while the field has focus ("-", "1e" on the way to a
   // number); what is stored is the number it makes, shown once the field is left
   const [ivText, setIvText] = useState<string | null>(null);
+  // the field goes without a blur when the plate closes or the latch switches it
+  // off: what was typed then is not shown again — the stored value is
+  const ivShown = popOpen && iasVariation !== null;
+  useEffect(() => {
+    if (!ivShown) setIvText(null);
+  }, [ivShown]);
 
   const popRef = useRef<HTMLDivElement>(null);
   const plateRef = useRef<HTMLButtonElement>(null);

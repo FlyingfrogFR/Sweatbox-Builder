@@ -61,14 +61,17 @@ export function tasOfIas(ias: number, altFt: number) {
   return a * Math.sqrt(5 * (Math.pow(qc / p + 1, 2 / 7) - 1));
 }
 
+/** A designator as PREVIEW's reader takes one (src/sim/engine.ts parseScenario):
+ *  a letter, then one to three letters or digits. */
+const DESIGNATOR = /^[A-Z][A-Z0-9]{1,3}$/;
 /** The type a field names: its first part that looks like a designator, so
- *  "b77w", " B738 " and "B738/L" (a suffix typed with the type) are B77W and
- *  B738; anything else as it is, upper-cased. */
+ *  "b77w", " B738 ", "B738/L" (a suffix typed with the type) and "10/B738"
+ *  are B77W and B738; anything else as it is, upper-cased. */
 export const perfType = (type: any): string => {
   const parts = String(type ?? "")
     .split("/")
     .map((p) => p.trim().toUpperCase());
-  return parts.find((p) => /^[A-Z0-9]{2,4}$/.test(p)) ?? parts.join("/");
+  return parts.find((p) => DESIGNATOR.test(p)) ?? parts.join("/");
 };
 const key = perfType;
 
@@ -113,7 +116,8 @@ export function filedTas(a: any, perf?: PerfTable | null): number {
  *  lacks the type or gives no cruise speed at its level), and how many aircraft file their
  *  own TAS. */
 export function perfCover(aircraft: any[], perf: PerfTable | null | undefined) {
-  const list = (aircraft || []).filter((a) => a && String(a.type ?? "").trim());
+  const all = (aircraft || []).filter(Boolean);
+  const list = all.filter((a) => String(a.type ?? "").trim());
   const types = [...new Set(list.map((a) => key(a.type)))].sort();
   const at420 = new Set<string>();
   for (const a of list)
@@ -122,10 +126,12 @@ export function perfCover(aircraft: any[], perf: PerfTable | null | undefined) {
   return {
     loaded: !!perf,
     types: types.length,
-    aircraft: list.length,
-    own: list.filter((a) => ownTas(a) !== null).length,
+    aircraft: all.length,
+    own: all.filter((a) => ownTas(a) !== null).length,
     missing: perf ? types.filter((t) => !perf[t]) : [],
     at420: types.filter((t) => at420.has(t)),
+    // flight plans without a type (a NEW aircraft left untyped): 420 kt unless their own TAS
+    untyped420: all.filter((a) => !String(a.type ?? "").trim() && ownTas(a) === null).length,
   };
 }
 
@@ -144,18 +150,21 @@ export function perfCoverText(c: ReturnType<typeof perfCover>): string {
     if (c.own === c.aircraft) return `${none}; every flight plan files its own TAS.`;
     return `${none}; ${c.own === 1 ? "1 flight plan files its" : `${c.own} flight plans file their`} own TAS, the others 420 kt.`;
   }
+  const untyped = c.untyped420
+    ? ` ${c.untyped420 === 1 ? "A flight plan without a type files" : `${c.untyped420} flight plans without a type file`} 420 kt.`
+    : "";
   if (!c.types)
-    return "Performance file loaded: the types of the scenario's aircraft will be written.";
+    return `Performance file loaded: the types of the scenario's aircraft will be written.${untyped}`;
   const all = c.types === 1 ? "the one type" : `all ${c.types} types`;
   const low = c.at420.filter((t) => !c.missing.includes(t));
   if (!c.missing.length && !low.length)
-    return `Performance and filed TAS written for ${all} of this scenario.`;
+    return `Performance and filed TAS written for ${all} of this scenario.${untyped}`;
   const blocks = c.missing.length
     ? `Performance for ${c.types - c.missing.length} of ${c.types} ${c.types === 1 ? "type" : "types"} — not in the loaded file: ${c.missing.map((t) => (c.at420.includes(t) ? `${t} (420 kt)` : t)).join(", ")}.`
     : `Performance written for ${all}.`;
   return low.length
-    ? `${blocks} No cruise speed in the table at their level, filed at 420 kt: ${low.join(", ")}.`
-    : blocks;
+    ? `${blocks} No cruise speed in the table at their level, filed at 420 kt: ${low.join(", ")}.${untyped}`
+    : `${blocks}${untyped}`;
 }
 
 /**
@@ -163,11 +172,15 @@ export function perfCoverText(c: ReturnType<typeof perfCover>): string {
  * — the ICAO form TYPE/WTC-EQUIPMENT/SURVEILLANCE (B738/M-SDE3FGHIJ1RWY/LB1).
  * A EuroScope set to ICAO equipment reads RVSM from the W between the dash and
  * the slash; a type the wake table does not know is written M. The ICAO form
- * writes the type as perfType reads it (upper case, without a suffix typed with it).
+ * writes the type as perfType reads it (upper case, without a suffix typed with it);
+ * a type with no designator in it is written as it is.
  */
 export function aircraftField(type: any, icao?: unknown): string {
-  if (icao !== true) return String(type ?? "");
-  // the type as the readers take it: "b77w " or "B738/L" would put the suffix first
+  // (as 7.14.0 wrote it, an aircraft without a type included)
+  if (icao !== true) return `${type}`;
+  // the type as the readers take it: "b77w " or "B738/L" would put the suffix first;
+  // a text with no designator in it ("B77W-300ER") cannot take the ICAO form
   const t = perfType(type);
+  if (!DESIGNATOR.test(t)) return `${type}`;
   return `${t}/${wtcOf(t) ?? "M"}-${ICAO_EQUIPMENT}`;
 }
