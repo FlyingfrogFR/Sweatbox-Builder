@@ -9,6 +9,7 @@ import { emptyAc } from "../core/model";
 import { trimRoute, stripDct, countDct } from "../core/route";
 import { preEntryOffset, destinationPoint } from "../core/geo";
 import { DeckKey, Latch, HoldKey, StripDctKey } from "./ui";
+import { ownTas } from "../core/perf";
 
 const LB = "block text-[9.5px] tracking-wide text-tx7 uppercase font-bold mb-1 select-none";
 const IP =
@@ -53,6 +54,8 @@ export function AircraftDrawer({ aircraft, waypoints, onSave, onCancel, onDelete
   }, [aircraft]);
 
   const update = (f: string, v: any) => setA((prev: any) => ({ ...prev, [f]: v }));
+  // a Filed TAS the flight plan cannot file (perf.ts ownTas): kept as typed, said so
+  const tasIgnored = a.tas !== "" && a.tas != null && ownTas(a) === null;
   const pickSpawn = (w: any) => {
     setA((prev: any) => ({ ...prev, lat: w.lat, lon: w.lon, spawnWaypoint: w.name }));
     setWptSearch("");
@@ -317,7 +320,7 @@ export function AircraftDrawer({ aircraft, waypoints, onSave, onCancel, onDelete
             />
           </div>
         </div>
-        <div className="grid grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-4 gap-2.5">
           <div>
             <label className={LB}>Alt (ft)</label>
             <input
@@ -334,6 +337,28 @@ export function AircraftDrawer({ aircraft, waypoints, onSave, onCancel, onDelete
               className={IP}
               value={a.gs}
               onChange={(e) => update("gs", +e.target.value)}
+            />
+          </div>
+          <div
+            title={
+              tasIgnored
+                ? "Not filed: a flight plan files 40 to 999 kt. The plan files what an empty field would — the loaded performance file's cruise TAS for the type at its cruise level, 420 kt when there is none."
+                : "The TAS this flight plan files. Empty = the loaded performance file's cruise TAS for the type at its cruise level, 420 kt when there is none."
+            }
+          >
+            <label className={tasIgnored ? `${LB} !text-am-fg` : LB}>
+              {tasIgnored ? "Not filed" : "Filed TAS"}
+            </label>
+            <input
+              type="number"
+              min={40}
+              max={999}
+              className={tasIgnored ? IP.replace("border-bd3", "border-am-bd") : IP}
+              aria-invalid={tasIgnored}
+              value={a.tas ?? ""}
+              onChange={(e) => update("tas", e.target.value === "" ? "" : +e.target.value)}
+              placeholder="auto"
+              data-drawer-tas
             />
           </div>
           <div>

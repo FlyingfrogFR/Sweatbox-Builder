@@ -830,11 +830,13 @@ export function lint(scn: any, nav: Nav | null, routes: any[]) {
     const eq = a.acftField.split("/"),
       ti = eq.indexOf(a.type),
       suf = ti >= 0 && ti < eq.length - 1 ? eq[eq.length - 1] : "";
-    if (suf.length > 1)
+    // Two forms are read: TYPE/L (one letter) and the ICAO form
+    // TYPE/WTC-EQUIPMENT/SURVEILLANCE, where a W in the equipment is RVSM.
+    if (suf.length > 1 && !/^[A-Z0-9]{2,4}\/[LMHJ]-[A-Z0-9]+\/[A-Z0-9]+$/.test(a.acftField))
       add(
         "warn",
         i,
-        `Equipment suffix "${suf}" in ${a.acftField}: EuroScope reads single-letter suffixes such as /L.`,
+        `Equipment suffix "${suf}" in ${a.acftField}: EuroScope reads one letter (B738/L) or the ICAO form (B738/M-SDE3FGHIJ1RWY/LB1).`,
       );
     if (!a.ppAll) add("info", i, "No PSEUDOPILOT:ALL line before this aircraft.");
     if (!a.pseudo) add("warn", i, "No INITIALPSEUDOPILOT line.");

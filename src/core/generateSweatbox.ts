@@ -10,13 +10,32 @@
 // @N line with heading encoded as round(heading*2.88)*4 (fields 8 and 10 literal
 // zeros), $FP / SIMDATA:...:0.010:0.0 / $ROUTE, optional START, DELAY:3:7,
 // optional REQALT:<wpt>:<alt>, and optional INITIALPSEUDOPILOT.
+//
+// The speed block (7.15.0), each part only when asked for — without it the
+// output is byte for byte what it was: the PERFAC / PERFLINE blocks of the
+// types the scenario flies (opts.perf, after AIRPORT_ALT); the filed TAS of
+// each flight plan (the aircraft's own `tas`, else the table's cruise TAS for
+// its type at its cruise level, else 420); IASVARIATION:<0–20> in every
+// aircraft block (opts.iasVariation); the aircraft type in ICAO form
+// TYPE/WTC-EQUIPMENT/SURVEILLANCE (opts.icaoEquipment === true).
 
 import { preEntryOffset, bearingBetween, destinationPoint } from "./geo";
 import { nearestResolvableIdx, stripRouteSuffixes } from "./route";
+import { aircraftField, filedTas, iasVariationOf, perfLinesFor } from "./perf";
 
 export function generateSweatbox(s: any, waypoints: any[] = [], opts: any = {}) {
   const initPP = (opts.initPseudoPilot || "").trim();
+  const perf = opts.perf || null;
+  const iasVar = iasVariationOf(opts.iasVariation);
+  const icaoEquipment = opts.icaoEquipment === true;
   const L = ["PSEUDOPILOT:ALL", "", `AIRPORT_ALT:${(+s.airportAlt).toFixed(1)}`, ""];
+  // Performance of the types this scenario flies, so the file does not depend
+  // on the table of the EuroScope that loads it.
+  const perfLines = perfLinesFor(
+    perf,
+    (s.aircraft || []).map((a: any) => a.type),
+  );
+  if (perfLines.length) L.push(...perfLines, "");
   for (const ils of s.ils)
     L.push(
       `ILS${ils.name}:${(+ils.lat1).toFixed(7)}:${(+ils.lon1).toFixed(7)}:${(+ils.lat2).toFixed(7)}:${(+ils.lon2).toFixed(7)}`,
@@ -150,7 +169,7 @@ export function generateSweatbox(s: any, waypoints: any[] = [], opts: any = {}) 
       `@N:${a.callsign}:${a.squawk}:1:${sLat.toFixed(7)}:${sLon.toFixed(7)}:${a.alt}:0:${encodedHdg}:0`,
     );
     L.push(
-      `$FP${a.callsign}:*A:I:${a.type}:420:${a.origin}:0000:0000:${a.cruiseAlt}:${a.dest}:00:00:0:0::/v/:${a.fpRoute}`,
+      `$FP${a.callsign}:*A:I:${aircraftField(a.type, icaoEquipment)}:${filedTas(a, perf)}:${a.origin}:0000:0000:${a.cruiseAlt}:${a.dest}:00:00:0:0::/v/:${a.fpRoute}`,
     );
     L.push(`SIMDATA:${a.callsign}:*:*:25:1:0.010:0.0`);
     // EuroScope skips a route token carrying a speed/level suffix, so $ROUTE
@@ -159,6 +178,7 @@ export function generateSweatbox(s: any, waypoints: any[] = [], opts: any = {}) 
     if (a.start !== "" && a.start != null && +a.start > 0) L.push(`START:${a.start}`);
     L.push("DELAY:3:7");
     if (a.reqAltWpt && a.reqAltVal) L.push(`REQALT:${a.reqAltWpt}:${a.reqAltVal}`);
+    if (iasVar !== null) L.push(`IASVARIATION:${iasVar}`);
     if (initPP) L.push(`INITIALPSEUDOPILOT:${initPP}`);
   }
   L.push("");

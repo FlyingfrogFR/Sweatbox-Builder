@@ -556,8 +556,24 @@ export function routeCheckTitle(r: RouteCheckResult, ctx: RouteCheckCtx): string
 // ------------------------------------------------------------ FPL text ---
 // Item 9's wake category, ICAO Doc 8643 — its own table: the app's TYPE_CATS
 // groups types for traffic generation (B748 with the A380, no GA designators).
+// The heavies are the H designators of Doc 8643 a sweatbox can meet — every
+// one the public AircraftPerformance.txt defines — military ones included:
+// the export writes the aircraft field in ICAO form (perf.ts aircraftField),
+// where an A339 or an A400 written M would be wrong.
 const WTC_J = new Set(["A388"]);
-const WTC_H = new Set([...TYPE_CATS.H.types, "B748", "A124", "AN22", "IL96"]);
+// prettier-ignore
+const WTC_H = new Set([
+  ...TYPE_CATS.H.types,
+  "A30B", "A310", "A337", "A338", "A339", "A342", "A358", "A3ST", "A400",
+  "A124", "A225", "AN22", "AN70",
+  "B703", "B748", "B74D", "B74R", "BLCF", "BSCA", "B778", "B52", "B1", "B2",
+  "DC10", "DC85", "DC86", "DC87",
+  "L101", "C5", "C5M", "C141",
+  "C17", "C135", "K35R", "K35E", "E3CF", "E3TF", "E6", "E767", "R135",
+  "IL62", "IL76", "IL78", "IL86", "IL96", "A50",
+  "T144", "T160", "TU95",
+  "VC10", "Y20", "CONC",
+]);
 const WTC_L = new Set([
   ...TYPE_CATS.L.types,
   "P28A",
@@ -588,7 +604,10 @@ const WTC_L = new Set([
   "PC6T",
   "AT3T",
 ]);
-const wtcOf = (type: string): string | null => {
+/** Item 10 of the plans the app writes: the IFPS text and the scenario file's
+ *  aircraft field in ICAO form. The W is RVSM, the Y 8.33 kHz. */
+export const ICAO_EQUIPMENT = "SDE3FGHIJ1RWY/LB1";
+export const wtcOf = (type: string): string | null => {
   const t = String(type || "").toUpperCase();
   if (WTC_J.has(t)) return "J";
   if (WTC_H.has(t)) return "H";
@@ -670,7 +689,7 @@ export function fplText(
   notes.push("Equipment and PBN are placeholders — the pool does not keep them");
   const text = [
     `(FPL-${cs || "ZZZZZ"}-${rules}${rules === "V" ? "G" : "S"}`,
-    `-${type}/${wtc}-SDE3FGHIJ1RWY/LB1`,
+    `-${type}/${wtc}-${ICAO_EQUIPMENT}`,
     `-${origin}1200`,
     `-${[group, ...parts].join(" ")}`,
     `-${dest}${eet}`,

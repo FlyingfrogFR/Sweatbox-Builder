@@ -23,6 +23,13 @@ export function defaultScenario() {
     // global "last used" mirror until the first edit pins one here. See
     // src/core/exportSettings.ts for the precedence.
     exportSettings: null,
+    // The speed block (7.15.0, perf.ts). IASVARIATION written for every
+    // aircraft: null = no line (EuroScope's own random offset), else 0–20.
+    // The aircraft type in ICAO form (B738/M-SDE3FGHIJ1RWY/LB1): only a
+    // literal true turns it on. Scenario fields, not plate fields: they travel
+    // with the slot and its .scenario.json bundle.
+    iasVariation: null,
+    icaoEquipment: false,
   };
 }
 

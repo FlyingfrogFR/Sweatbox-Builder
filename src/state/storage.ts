@@ -23,6 +23,7 @@ const KEYS_NAV = {
   gates: "sb:gates",
   navMeta: "sb:meta",
   pool: "sb:pool",
+  perf: "sb:perf",
 };
 
 type FailureListener = (key: string, error: unknown) => void;
@@ -113,6 +114,7 @@ export type StorageUsage = {
   scenarios: number;
   snapshots: number;
   pool: number;
+  perf: number; // the aircraft performance table (SETUP → NAVDATA)
   other: number;
   slots: number; // number of saved scenarios
   snapshotKeys: number; // slots that have a REWIND ring
@@ -137,6 +139,7 @@ export function storageUsage(): StorageUsage {
     scenarios: 0,
     snapshots: 0,
     pool: 0,
+    perf: 0,
     other: 0,
     slots: 0,
     snapshotKeys: 0,
@@ -152,6 +155,7 @@ export function storageUsage(): StorageUsage {
       u.snapshotKeys++;
     } else if (NAVDATA_KEYS.has(k)) u.navdata += n;
     else if (k === KEYS_NAV.pool) u.pool += n;
+    else if (k === KEYS_NAV.perf) u.perf += n;
     else u.other += n;
   }
   return u;
@@ -186,6 +190,10 @@ export const KEYS = {
   // PREVIEW's MAPS menu: per map unit, the maps switched on or off against
   // their default (7.15.0).
   previewMaps: "sb:previewmaps",
+  // EuroScope's AircraftPerformance.txt, parsed (perf.ts): { at, name, table }
+  // (7.15.0). Not navdata: navdata.json does not carry it and a navdata load
+  // or CLEAR leaves it alone.
+  perf: "sb:perf",
 };
 
 // Persist a value to localStorage and (optionally) mirror to a side effect.

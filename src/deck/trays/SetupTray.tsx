@@ -61,6 +61,9 @@ export function SetupTray(props: any) {
           onLoadRampAgent={props.onLoadRampAgent}
           onLoadRampConfig={props.onLoadRampConfig}
           onResetRampAgent={props.onResetRampAgent}
+          perf={props.perf}
+          onLoadPerf={props.onLoadPerf}
+          onResetPerf={props.onResetPerf}
           toast={props.toast}
         />
       )}
