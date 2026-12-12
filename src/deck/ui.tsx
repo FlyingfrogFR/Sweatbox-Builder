@@ -45,7 +45,6 @@ export function DeckKey({
       title={title}
       disabled={disabled}
       aria-expanded={expanded}
-      aria-haspopup={expanded === undefined ? undefined : true}
     >
       {led !== undefined && <span className={`dk-led ${led ? "dk-on" : ""}`} />}
       {children}

@@ -1796,7 +1796,8 @@ describe("the order a batch is taken in — by the loaded file list, and by what
     expect(step("sct", old, [next], "replace").stands).toEqual([1]);
     // the small one merged again — under its name, a new one, unchanged or with a fix more:
     // its entry's last stretch now comes after the big one's, so the big one's names were all
-    // there by then; they are not the small one's own all the same
+    // there by then; they are not the small one's own all the same (with the fix more, the
+    // small entry also lacks a name: that case holds by names held too)
     for (const again of [
       ["small_old.sct", small],
       ["small_copy.sct", small],
@@ -1849,6 +1850,103 @@ describe("the order a batch is taken in — by the loaded file list, and by what
       ]);
       expect(t.data.waypoints.find((w: any) => w.name === "DQ000").lat).toBe(44);
     }
+  });
+  it("an entry's own names: nine tenths of the file's, by the end of its first stretch or new in a later one, loaded", () => {
+    const own = (p: string, lat: number, n: number) =>
+      Array.from({ length: n }, (_, i) => wp(`${p}${String(i).padStart(3, "0")}`, lat, i / 100));
+    // A package that holds a smaller one and as many names of its own, the smaller one merged
+    // again: the bigger one's next copy (one of its own gone) has only half its names in the
+    // lists by the end of the smaller one's first stretch — not the smaller one's own
+    const small = fixes(...own("SM", 40, 20));
+    let h = history("sct", [
+      ["small.sct", small],
+      ["big.sct", fixes(...small.waypoints, ...own("BG", 50, 20))],
+    ]);
+    h = step("sct", h, [["small.sct", small]], "merge");
+    const half = fixes(...small.waypoints, ...own("BG", 50, 19));
+    expect(step("sct", h, [["big_2613.sct", half]], "replace").stands).toEqual([1]);
+    // names the lists do not hold are no entry's own: with 8 new names beside the smaller
+    // package (100 names) and 12 of the bigger one's 13, five sixths are the smaller one's
+    const hundred = fixes(...own("SM", 40, 100));
+    h = history("sct", [
+      ["small.sct", hundred],
+      ["big.sct", fixes(...hundred.waypoints, ...own("BG", 50, 13))],
+    ]);
+    h = step("sct", h, [["small.sct", hundred]], "merge");
+    const grown = fixes(...hundred.waypoints, ...own("BG", 50, 12), ...own("NW", 30, 8));
+    expect(step("sct", h, [["big_2613.sct", grown]], "replace").stands).toEqual([1]);
+    // what an entry's later stretch brought is its own too: a package (300 names) merged again
+    // with 20 new ones; its next copy also takes in a small neighbour's 15 names. By the end of
+    // its first stretch only 300 of the 335 were there — the 20 came in its later stretch
+    const C = fixes(...own("CC", 40, 300));
+    const D = fixes(...own("DD", 45, 15));
+    const cNew = own("CN", 41, 20);
+    h = history("sct", [
+      ["C.sct", C],
+      ["D.sct", D],
+    ]);
+    h = step("sct", h, [["C.sct", fixes(...C.waypoints, ...cNew)]], "merge");
+    const both = fixes(...C.waypoints, ...cNew, ...D.waypoints);
+    expect(step("sct", h, [["C_2613.sct", both]], "replace").stands).toEqual([0]);
+    // …and a later stretch ends where the next one starts: a small package merged again with
+    // one fix more, then a bigger one that holds it and 20 of its own, then the small one again
+    // (it brings nothing). The bigger one's next copy is not the small one's
+    const ten = fixes(...own("SM", 40, 10));
+    const smNew = wp("SMNEW", 41, 1);
+    h = history("sct", [["small.sct", ten]]);
+    h = step("sct", h, [["small.sct", fixes(...ten.waypoints, smNew)]], "merge");
+    h = step("sct", h, [["big.sct", fixes(...ten.waypoints, ...own("BG", 50, 20))]], "merge");
+    h = step("sct", h, [["small.sct", ten]], "merge");
+    const next = fixes(...ten.waypoints, smNew, ...own("BG", 50, 19));
+    expect(step("sct", h, [["big_2613.sct", next]], "replace").stands).toEqual([1]);
+  });
+  it("a file that brought nothing is stood for by none; the best fit adds up the names held over every pair", () => {
+    // P, then X (three of P's fixes: it brings nothing), then Q (and P0 elsewhere)
+    const P = fixes(...Array.from({ length: 10 }, (_, i) => wp(`P${i}`, 48, i)));
+    const X = fixes(...P.waypoints.slice(0, 3));
+    const Q = fixes(...Array.from({ length: 10 }, (_, i) => wp(`Q${i}`, 44, i)), wp("P0", 44, 0));
+    const h = history("sct", [
+      ["P.sct", P],
+      ["X.sct", X],
+      ["Q.sct", Q],
+    ]);
+    // a renamed copy of X is new: merged, it is named last, not beside X
+    const m = step("sct", h, [["X_copy.sct", X]], "merge");
+    expect([m.stands, m.files]).toEqual([[-1], ["P.sct", "X.sct", "Q.sct", "X_copy.sct"]]);
+    // …and a REPLACE takes it after Q: Q's P0 wins
+    const r = step(
+      "sct",
+      h,
+      [
+        ["Q.sct", Q],
+        ["X_copy.sct", X],
+      ],
+      "replace",
+    );
+    expect(r.taken).toEqual(["Q.sct", "X_copy.sct"]);
+    expect(r.data.waypoints.find((w: any) => w.name === "P0").lat).toBe(44);
+    // two files that each fit both entries: the pairing that holds most over both wins — B
+    // for E0 (92 of 100) and A for E1 (10 of 10), not A for E0 (95) and B for E1 (9)
+    const own = (p: string, lat: number, n: number) =>
+      Array.from({ length: n }, (_, i) => wp(`${p}${String(i).padStart(3, "0")}`, lat, i / 100));
+    const E0 = fixes(...own("EA", 40, 100));
+    const E1 = fixes(...own("EB", 45, 10));
+    const he = history("sct", [
+      ["E0.sct", E0],
+      ["E1.sct", E1],
+    ]);
+    const A = fixes(...E0.waypoints.slice(0, 95), ...E1.waypoints);
+    const B = fixes(...E0.waypoints.slice(0, 92), ...E1.waypoints.slice(0, 9));
+    const u = step(
+      "sct",
+      he,
+      [
+        ["A.sct", A],
+        ["B.sct", B],
+      ],
+      "replace",
+    );
+    expect(u.taken).toEqual(["B.sct", "A.sct"]);
   });
   it("names decide before entries, entries before the file's own names; equal fits: the later entry, then the file picked first", () => {
     const stock = Array.from({ length: 10 }, (_, i) => wp(`ST${i}`, 48, i / 10));

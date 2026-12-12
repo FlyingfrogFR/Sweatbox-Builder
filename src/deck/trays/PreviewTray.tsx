@@ -392,7 +392,8 @@ export function PreviewTray({
   // ---------- canvases ----------
   const boxRef = useRef<HTMLDivElement>(null);
   // Its rows scroll inside the scope: the list never reaches past the
-  // scope's bottom edge, however small the window.
+  // scope's bottom edge, however small the window — refit when the window or
+  // the scope changes size (the strip below wraps when PLAY turns into PAUSE).
   const mapsRows = useRef<HTMLDivElement>(null);
   const [mapsRoom, setMapsRoom] = useState(420);
   useLayoutEffect(() => {
@@ -405,7 +406,12 @@ export function PreviewTray({
     };
     fit();
     window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
+    const ro = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
+    if (ro && boxRef.current) ro.observe(boxRef.current);
+    return () => {
+      window.removeEventListener("resize", fit);
+      ro?.disconnect();
+    };
   }, [mapsOpen, full]); // eslint-disable-line react-hooks/exhaustive-deps
   const cvRef = useRef<HTMLCanvasElement>(null);
   const tlRef = useRef<HTMLCanvasElement>(null);

@@ -612,10 +612,11 @@ export function oldEse(
 //    end of its first stretch, or brought by its later ones (a package that
 //    was merged again has a last stretch after the packages loaded since,
 //    so the second limit alone no longer keeps out a bigger file that holds
-//    it) — then by names, then whole entries. (A file that is beyond the
-//    limits against its own package's entry has no fit there; if it holds
-//    all of a smaller package that was merged again, that entry is the only
-//    one it fits, and it stands for it.)
+//    it) — then by names, then whole entries, then its own names there.
+//    (A file that holds too little of its own package's entry has no fit
+//    there; if it holds all of a smaller package that was merged again, and
+//    few names the lists do not hold, that entry is the only one it fits,
+//    and it stands for it.)
 // 3. Every other file is new: after those, in the order picked.
 //
 // A name here is what a next cycle keeps: a fix's or an airport's name, a
@@ -638,8 +639,9 @@ export function oldEse(
 //
 // A file MERGED while it stands for an entry is named beside that entry
 // (fileList), not at the end, and what it brought — then, and when it is
-// merged again under that name — is kept as that entry's (partList): its
-// package keeps its place in the order and stays one entry. In the refresh
+// merged again under that name — is kept as that entry's (partList; where
+// the starts are known from the top of the lists, as 7.15.0 writes them):
+// its package keeps its place in the order and stays one entry. In the refresh
 // after such a merge the package comes first again, so what its newer copy
 // added then wins over the packages loaded in between.
 
