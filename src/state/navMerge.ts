@@ -615,8 +615,8 @@ export function oldEse(
 //    it) — then by names, then whole entries, then its own names there.
 //    (A file that holds too little of its own package's entry has no fit
 //    there; if it holds all of a smaller package that was merged again, and
-//    few names the lists do not hold, that entry is the only one it fits,
-//    and it stands for it.)
+//    nearly all its names were in the lists by the end of that entry's last
+//    stretch, that entry is the only one it fits, and it stands for it.)
 // 3. Every other file is new: after those, in the order picked.
 //
 // A name here is what a next cycle keeps: a fix's or an airport's name, a
