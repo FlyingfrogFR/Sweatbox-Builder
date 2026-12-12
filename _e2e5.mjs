@@ -1,5 +1,5 @@
 import { chromium } from "playwright-core";
-const browser = await chromium.launch({ executablePath: "/opt/pw-browsers/chromium-1194/chrome-linux/chrome" });
+const browser = await chromium.launch({ executablePath: process.env.PW_CHROME || "/opt/pw-browsers/chromium" });
 const page = await (await browser.newContext({ viewport: { width: 1500, height: 940 }, deviceScaleFactor: 2 })).newPage();
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
@@ -19,8 +19,11 @@ t.includes("AFR100") ? ok("stocked pool -> lands on POOL table (50 entries)") : 
 t.toLowerCase().includes("username") ? fail("simbrief inline (should be its own section)") : ok("fetchers not inline with the table");
 await page.click('.dk-tray.dk-open .dk-latch:has-text("SIMBRIEF")');
 await page.waitForTimeout(250);
-t = await page.textContent(".dk-tray.dk-open");
+// The pool body stays mounted, hidden, while another section is in front (a
+// half-edited row survives a look elsewhere): judge by what is shown.
+t = await page.locator(".dk-tray.dk-open").innerText();
 t.includes("AFR100") ? fail("pool table bleeding into SIMBRIEF section") : ok("SIMBRIEF is a clean sub-section");
+t.includes("FETCH OFP") ? ok("SIMBRIEF shows its fetcher") : fail("SIMBRIEF section empty");
 await page.keyboard.press("Escape");
 await page.waitForTimeout(200);
 
@@ -47,7 +50,8 @@ t = await page.textContent(".dk-tray.dk-open");
 t.includes("ADD AIRCRAFT") ? ok("AIRBORNE remembers MANUAL sub-section") : fail("lost airborne sub-choice");
 
 await page.waitForTimeout(200);
-await page.screenshot({ path: "docs/screenshots/flightdeck-dark.png" });
+// The README's dark screenshot, only when asked: a test run leaves the tree as it was.
+if (process.env.SBX_README_SHOT) await page.screenshot({ path: "docs/screenshots/flightdeck-dark.png" });
 if (errors.length) fail("page errors: " + errors.join(" | "));
 await browser.close();
 console.log(process.exitCode ? "E2E FAILED" : "E2E PASSED");
