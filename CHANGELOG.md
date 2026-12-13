@@ -8,6 +8,28 @@ The app checks this repository for new versions on launch and shows you the
 notes for the release it is offering, so what you read here is what you read
 in the update prompt.
 
+## 7.16.0 — 2026-12-13
+
+- **Navdata no longer limited to 5 MB.** The sector and ESE data are now
+  kept in the app's database storage, apart from the roughly 5 MB that
+  holds scenarios, the pool and settings. Merged packages (LFXXN and LFRR
+  together take about 3 MB) no longer fill it: more packages fit, and the
+  scenarios have the 5 MB to themselves. STORAGE FULL lists the navdata as
+  kept apart, and the MERGE / REPLACE question no longer warns about the
+  5 MB.
+- **Nothing to do.** At the first start, the navdata already loaded moves
+  there by itself.
+- **Going back to 7.15 or earlier:** that version finds no navdata — load
+  the files there. Back on this version, each kind (sector or ESE) loaded
+  or cleared there is taken over; the other kind stays as it was.
+- **NAVDATA NOT STORED.** If the app's database refuses the navdata (the
+  disk nearly full, or the webview lost its database), the deck says so:
+  what NAVDATA shows stays in use until the app closes, scenarios are saved
+  as usual, and TRY AGAIN stores it again.
+- **NAVDATA NOT READ.** A start that cannot read the stored navdata says
+  so, and RELOAD reads it again. Load or clear navdata only once it is
+  read.
+
 ## 7.15.0 — 2026-12-12
 
 - **NAVDATA: several sector files at once.** The sector file and ESE cards
